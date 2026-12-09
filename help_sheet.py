@@ -65,8 +65,8 @@ class HelpSheet(QDialog):
         p.setFont(marker_font(15))
         p.setPen(ink)
         title = QRectF(card.left() + 28, card.top() + 32, W - 56, 30)
-        p.drawText(title, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Шпаргалка")
-        tw = p.fontMetrics().horizontalAdvance("Шпаргалка")
+        p.drawText(title, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Помощь")
+        tw = p.fontMetrics().horizontalAdvance("Помощь")
         p.setPen(QPen(QColor(red.red(), red.green(), red.blue(), 170), 2.2, Qt.PenStyle.SolidLine,
                       Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(title.left(), title.bottom() + 2), QPointF(title.left() + tw, title.bottom() + 3))

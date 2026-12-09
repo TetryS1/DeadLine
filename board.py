@@ -6279,7 +6279,7 @@ def placeholder_photo():
 def add_demo(board):
     photo = board.add_card(PhotoCard(placeholder_photo()), QPointF(-20, -10), animate=True)
     note1 = board.add_card(NoteCard("Зажми колёсико мыши — вылетит меню: цвет нитки, "
-                                    "новая записка или газета, корзина. F1 — шпаргалка."),
+                                    "новая записка или газета, корзина. F1 — Помощь по управлению."),
                            QPointF(-290, -60), animate=True, delay=0.10)
     note2 = board.add_card(NoteCard("Двойной клик по нитке — подпись. Зажми карточку на секунду, "
                                     "не двигая, — подсветится вся цепочка."),
