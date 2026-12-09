@@ -1,3 +1,27 @@
+"""Доска расследований — этап 1: доска, карточки, физика перетаскивания, тени.
+
+Запуск:  pip install PySide6  &&  python board.py
+
+Управление:
+  ЛКМ по карточке      — взять и таскать
+  Двойной клик по доске — новая записка; по записке — править текст; по фотке — подпись маркером
+  Тащи файл-картинку в окно: под курсором повиснет полароид, отпустишь — он упадёт. Или Ctrl+V
+  Колесо — зум, правая кнопка мыши — двигать доску
+  Зажатое колёсико — меню: справа цвета ниток, слева записка/газета, снизу корзина, сверху поиск
+  Поиск: пишешь слова — подсвечиваются карточки с похожей подписью/текстом; кнопки-фильтры
+    (записки, газеты, фотки) — подсветить карточки этого типа. Esc — снять подсветку и закрыть поиск
+  Двойной клик по нитке — подпись на ней
+  Зажать карточку на треть секунды, не двигая — подсветится вся цепочка связанных карточек
+  Нитка: тяни за булавку одной карточки и отпусти на другой. Повторить — нитка уберётся
+  Скрепка: положи одну карточку поверх другой и наведи курсор на верхнюю — у края нахлёста
+    появится пунктирная скрепка. Наведи на неё — подсветится, кликни — скрепка встанет,
+    и карточки поедут вместе. Клик по самой скрепке снимает её
+  Delete — удалить карточку под курсором (вместе с её нитками)
+  Ctrl+S сохранить, Ctrl+Shift+S сохранить как, Ctrl+O открыть, Ctrl+N новая доска
+  Аппаратное ускорение (OpenGL) включено по умолчанию; --nogl — программная отрисовка (с кэшем карточек и скрепок)
+  Шкаф с досками: на его передней панели карточки «Сохранить» и «Сохранить как…» (красная точка — есть несохранённые правки)
+  Доски лежат в папке boards рядом со скриптом: boards/<название>/board.json + images/
+"""
 import difflib
 import importlib
 import json
@@ -24,6 +48,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, 
 
 import paper_dialog
 import board_history
+import help_sheet
 
 # ---------- настройки "ощущения" (крутить тут) ----------
 SPRING_K = 140.0         # жёсткость пружины наклона
@@ -388,6 +413,7 @@ def clip_wire_points():
     return [(x + dx, y + dy) for x, y in over], [(x + dx, y + dy) for x, y in under]
 
 
+DRAFT = "Черновик"       # папка, куда пишется безымянная доска
 AUTOSAVE_MS = 20000      # как часто автосохранять, мс
 
 class ClipShapes:
@@ -3705,6 +3731,12 @@ def draw_menu_icon(p, kind, c, s):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QPointF(-2.5, -2.5), 6.5, 6.5)
         p.drawLine(QPointF(2.5, 2.5), QPointF(9, 9))
+    elif kind == "rename":                       # карандаш
+        p.setPen(QPen(QColor("white"), 1.9, Qt.PenStyle.SolidLine,
+                      Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon(QPolygonF([QPointF(-9, 9), QPointF(-7, 3), QPointF(5, -9), QPointF(9, -5), QPointF(-3, 7)]))
+        p.drawLine(QPointF(2, -6), QPointF(6, -2))
     elif kind == "trash":
         p.setPen(QPen(QColor("white"), 1.9, Qt.PenStyle.SolidLine,
                       Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -3929,6 +3961,7 @@ class Drawer:
         self.closing = False
         self.pick_i = None
         self.torn = None                     # удаляемая папка, пока играет анимация
+        self.renaming = None                 # (папка, текст, каретка, выделено, занято), пока печатают имя
         self.after = None                    # что сделать, когда шкаф закроется (загрузить доску / создать новую)
         self._ready = None
         self._last_bottom = 0
@@ -4421,12 +4454,15 @@ class Drawer:
         p.save()
         p.setClipRect(QRectF(right, 0.0, 4000.0, max(0.0, self.ext)), Qt.ClipOperation.IntersectClip)
         for i, f in enumerate(self.folders):
-            if f.hover <= 0.01 or not f.name or (i and saved_a <= 0.01):
+            typing = self.renaming if self.renaming and self.renaming[0] is f else None
+            if (f.hover <= 0.01 and not typing) or not f.name or (i and saved_a <= 0.01):
                 continue
             y = self.folder_top(i) - 9.0 * f.hover - 78.0 * (1.0 - (1.0 - f.pick) ** 3)
-            e = 1.0 - (1.0 - f.hover) ** 3
+            e = 1.0 if typing else 1.0 - (1.0 - f.hover) ** 3
             room = self.view.viewport().width() - (right + 10.0)
             pw = max(60.0, min(float(self.PW), fm.horizontalAdvance(f.name) + 24.0, room))
+            if typing:                                       # растёт вместе с текстом
+                pw = max(90.0, min(fm.horizontalAdvance(typing[1]) + 28.0, room))
             pr = QRectF(right - pw + (pw + 8.0) * e, y + 6.0, pw, 26.0)
             p.setOpacity(saved_a if i else 1.0)
             pg = QLinearGradient(0.0, pr.top(), 0.0, pr.bottom())
@@ -4437,6 +4473,16 @@ class Drawer:
             p.drawRoundedRect(pr, 4, 4)
             p.setPen(QColor(38, 36, 32))
             p.setFont(self.font)
+            if typing:
+                _, text, caret, selected, bad = typing
+                x0, top = pr.left() + 10.0, pr.center().y() - fm.height() / 2.0
+                if selected:
+                    p.fillRect(QRectF(x0, top, fm.horizontalAdvance(text), fm.height()), QColor(120, 150, 200, 100))
+                p.setPen(QColor(175, 30, 30) if bad else QColor(38, 36, 32))
+                p.drawText(QPointF(x0, top + fm.ascent()), text)
+                x = x0 + fm.horizontalAdvance(text[:caret])
+                p.drawLine(QPointF(x, top), QPointF(x, top + fm.height()))
+                continue
             p.drawText(pr.adjusted(10, 0, -8, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                        fm.elidedText(f.name, Qt.TextElideMode.ElideRight, int(pw - 18)))
         p.restore()
@@ -4505,7 +4551,50 @@ class Drawer:
                 p.drawLine(QPointF(cx - 14 + off, cy + off), QPointF(cx + 14 + off, cy + off))
                 p.drawLine(QPointF(cx + off, cy - 14 + off), QPointF(cx + off, cy + 14 + off))
 
+        if f.name == DRAFT:
+            self._paint_creases(p, x, y + 9.0, fw)
+
+    _mesh = None
+
+    @classmethod
+    def _crumple_mesh(cls):
+        """Мятая бумага — гранёная: сетка с неровными узлами и «высотой», тон грани зависит от наклона."""
+        if cls._mesh is None:
+            rnd, cols, rows = random.Random(11), 11, 5
+            pts = [[(c / cols + (rnd.uniform(-.38, .38) / cols if 0 < c < cols else 0.0),
+                     r / rows + (rnd.uniform(-.38, .38) / rows if 0 < r < rows else 0.0), rnd.uniform(-1, 1))
+                    for c in range(cols + 1)] for r in range(rows + 1)]
+            mesh = []
+            for r in range(rows):
+                for c in range(cols):
+                    a, b, d, e = pts[r][c], pts[r][c + 1], pts[r + 1][c], pts[r + 1][c + 1]
+                    for tri in ((a, b, d), (b, e, d)) if (r + c) % 2 else ((a, b, e), (a, e, d)):
+                        shade = ((tri[1][2] - tri[0][2]) * 0.6 + (tri[2][2] - tri[0][2]) * 0.8) * 0.5
+                        mesh.append(([(q[0], q[1]) for q in tri], shade))
+            cls._mesh = mesh
+        return cls._mesh
+
+    def _paint_creases(self, p, x, y, w):
+        """Черновик помят: бумага из граней разного тона, тонкие сгибы между ними и загнутый уголок."""
+        h = self.FHT - 9.0
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setClipRect(QRectF(x + 1.0, y, w - 2.0, h))
+        for pts, shade in self._crumple_mesh():
+            poly = QPolygonF([QPointF(x + u * w, y + v * h) for u, v in pts])
+            k = max(-1.0, min(1.0, shade))
+            p.setBrush(QColor(255, 246, 220, int(58 * k)) if k > 0 else QColor(70, 45, 15, int(-52 * k)))
+            p.setPen(QPen(QColor(80, 55, 20, 34), 0.7) if abs(k) > 0.35 else Qt.PenStyle.NoPen)
+            p.drawPolygon(poly)
+        c = x + w
+        p.setClipping(False)
+        p.setPen(QPen(QColor(110, 80, 35, 130), 0.8))
+        p.setBrush(QColor(238, 220, 172))
+        p.drawPolygon(QPolygonF([QPointF(c - 16, y + 1), QPointF(c - 1, y + 15), QPointF(c - 15, y + 14)]))
+        p.restore()
+
     # --- передняя панель: сталь, держатель с карточками «Сохранить», ручка ---
+
     @staticmethod
     def _floppy(p, c, plus, ink):
         s = 7.0
@@ -4783,7 +4872,8 @@ class BoardView(QGraphicsView):
         for keys, fn in (("Ctrl+S", self.save_board),
                          ("Ctrl+Shift+S", lambda: self.save_board(True)),
                          ("Ctrl+O", self.open_board),
-                         ("Ctrl+N", self.new_board)):
+                         ("Ctrl+N", self.new_board),
+                         ("F1", lambda: help_sheet.HelpSheet(self, hand_font, marker_font).exec())):
             QShortcut(QKeySequence(keys), self).activated.connect(fn)
         scene.dirtyChanged.connect(self._update_title)
         self._update_title()
@@ -5237,7 +5327,8 @@ class BoardView(QGraphicsView):
             n = self.drawer.folder_at(e.position())            # колёсико по папке — меню с корзиной
             if n:                                              # 0 — папка с плюсом
                 self.menu = RadialMenu(e.position(), self.mapToScene(e.position().toPoint()),
-                                       [MenuItem("trash", "trash", 90, "Удалить")],
+                                       [MenuItem("rename", "rename", 270, "Переименовать"),
+                                        MenuItem("trash", "trash", 90, "Удалить")],
                                        self.drawer.folders[n].name, self.scene().thread_color)
                 self._menu_clock.restart()
                 self._menu_timer.start()
@@ -5417,6 +5508,10 @@ class BoardView(QGraphicsView):
 
     def _menu_action(self, m, it):
         sc = self.scene()
+        if it.kind == "rename":
+            name = m.target
+            QTimer.singleShot(0, lambda: self.rename_board(name))
+            return
         if it.kind == "trash":
             if isinstance(m.target, Thread):
                 sc.remove_thread(m.target, True)
@@ -5521,7 +5616,7 @@ class BoardView(QGraphicsView):
     def _tag_click(self, e):
         """Щелчок по бирке во время ввода ставит каретку, а не завершает ввод."""
         ed = self._label_edit
-        if ed is None or e.button() != Qt.MouseButton.LeftButton:
+        if ed is None or not hasattr(ed, "thread_item") or e.button() != Qt.MouseButton.LeftButton:
             return False
         t = ed.thread_item
         c, ang = t._tag
@@ -5536,18 +5631,73 @@ class BoardView(QGraphicsView):
         return True
 
     # --- сохранение / загрузка ---
+    in_draft = False                            # открытая безымянная доска и есть черновик
+
     def autosave(self):
-        """Тихо сохраняет уже названную доску. Пока что-то тащат или печатают — ждёт следующего раза."""
-        sc = self.scene()
-        if self.folder is None or not sc.dirty or self.history.busy():
-            return
+        """Тихо сохраняет доску; безымянную — в черновик. Пока что-то тащат или печатают — ждёт."""
+        if self.scene().dirty and not self.history.busy():
+            self._flush()
+
+    def _flush(self):
+        sc, folder = self.scene(), self.folder
+        if folder is None:
+            folder = BOARDS_DIR / DRAFT
+            if not self.in_draft and (folder / "board.json").is_file():
+                return False                        # чужой черновик не затираем
         try:
-            write_board(sc, self, self.folder)
+            write_board(sc, self, folder)
         except OSError as ex:                       # доска остаётся «несохранённой», попробуем снова
             print(f"[autosave] {ex}", flush=True)
-            return
+            return False
+        if self.folder is None:
+            self.in_draft = True
+            self._repoint(folder)
+            remember_last(DRAFT)
         sc.reset_dirty()
         self._update_title()
+        return True
+
+    def _repoint(self, folder):
+        """Картинки карточек теперь берутся из этой папки (старую можно убирать)."""
+        for card in self.scene().cards:
+            c = card.photo if isinstance(card, DossierCard) else card
+            if isinstance(c, PhotoCard) and c.image_path is not None:
+                new = folder / "images" / f"{c.uid}{c.image_path.suffix.lower()}"
+                if new.is_file():
+                    c.image_path = new
+
+    def _free_draft(self):
+        """Перед новой доской: что делать с прежним черновиком. False — передумали."""
+        draft = BOARDS_DIR / DRAFT
+        if not (draft / "board.json").is_file():
+            return True
+        answer = paper_dialog.ask(self, "Черновик занят", "В черновике остались записи. Что с ними сделать?",
+                                  [("Сохранить", "save"), ("Выкинуть", "drop"), ("Отмена", "cancel")],
+                                  cancel="cancel")
+        if answer == "drop":
+            QFile.moveToTrash(str(draft))
+        elif answer == "save":
+            def check(t):
+                n = safe_name(t)
+                if not n or n == DRAFT or (BOARDS_DIR / n).exists():
+                    return "err", "Нужно свободное название."
+                return None
+
+            text = paper_dialog.ask_text(self, "Сохранить черновик", "Название доски:", "", ok="Сохранить", check=check)
+            if text is None:
+                return False
+            try:
+                draft.rename(BOARDS_DIR / safe_name(text))
+            except OSError as ex:
+                paper_dialog.notice(self, "Черновик", f"Не получилось:\n{ex}")
+                return False
+            self._repoint(BOARDS_DIR / safe_name(text))
+        else:
+            return False
+        if draft.exists():                       # убрать не вышло: оставляем всё как было
+            return False
+        self.in_draft = False
+        return True
 
     def _update_title(self):
         name = self.folder.name if self.folder else "без названия"
@@ -5559,7 +5709,7 @@ class BoardView(QGraphicsView):
         if self.folder is None or save_as:
             def check(t):
                 n = safe_name(t)
-                if not n:
+                if not n or n == DRAFT:
                     return "err", "Нужно какое-нибудь название."
                 if (BOARDS_DIR / n).exists() and BOARDS_DIR / n != self.folder:
                     return "warn", f"Доска «{n}» уже есть."
@@ -5579,6 +5729,10 @@ class BoardView(QGraphicsView):
             paper_dialog.notice(self, "Сохранение", f"Не получилось сохранить:\n{ex}")
             return False
         self.folder = folder
+        if self.in_draft:                                     # черновик получил имя и больше не нужен
+            self._repoint(folder)
+            QFile.moveToTrash(str(BOARDS_DIR / DRAFT))
+            self.in_draft = False
         remember_last(folder.name)
         sc.reset_dirty()
         self._update_title()
@@ -5586,6 +5740,8 @@ class BoardView(QGraphicsView):
 
     def _confirm_discard(self):
         """True — можно закрывать/заменять текущую доску."""
+        if self.folder is None and (self.in_draft or self.scene().dirty) and self._flush():
+            return True                                       # всё лежит в черновике, спрашивать не о чем
         if not self.scene().dirty:
             return True
         answer = paper_dialog.ask(self, "Несохранённые изменения", "Сохранить доску перед закрытием?",
@@ -5596,7 +5752,7 @@ class BoardView(QGraphicsView):
         return answer == "discard"
 
     def new_board(self):
-        if not self._confirm_discard():
+        if not self._confirm_discard() or not self._free_draft():
             return
         self._reset_board()
 
@@ -5614,15 +5770,71 @@ class BoardView(QGraphicsView):
                 return None
         if not self._confirm_discard():
             return None
+        if folder is None and not self._free_draft():
+            return
         then = self._reset_board if folder is None else (lambda: self.load_folder(folder))
         return lambda: self._fly_away(then)
+
+    def rename_board(self, name):
+        """Новое название печатается прямо на табличке папки. Enter или клик мимо — готово, Esc — отмена."""
+        drawer = self.drawer
+        f = next((x for x in drawer.folders if x.name == name), None)
+        if f is None or drawer.busy:
+            return
+        ed = _PaperEdit(self.viewport())
+        ed.setMaxLength(80)                      # как у safe_name: длинное имя не должно обрезаться
+        ed.setText(name)
+        ed.selectAll()
+        ed.setGeometry(-1000, -1000, 200, 30)
+
+        def taken():
+            n = safe_name(ed.text())
+            return not n or n == DRAFT or (n.lower() != name.lower() and (BOARDS_DIR / n).exists())
+
+        def show(*_):
+            drawer.renaming = (f, ed.text(), ed.cursorPosition(), ed.hasSelectedText(), taken())
+            self.viewport().update()
+
+        def done():
+            if ed.finished:
+                return
+            ed.finished = True
+            new, bad = safe_name(ed.text()), taken()
+            drawer.renaming, drawer.busy = None, False
+            self._label_edit = None
+            ed.hide()
+            ed.deleteLater()
+            if not ed.cancelled and not bad and new != name:
+                current = self.folder == BOARDS_DIR / name or (name == DRAFT and self.in_draft)
+                try:
+                    (BOARDS_DIR / name).rename(BOARDS_DIR / new)
+                except OSError as ex:
+                    paper_dialog.notice(self, "Переименование", f"Не получилось:\n{ex}")
+                    return
+                f.name = new
+                if current:
+                    self.folder, self.in_draft = BOARDS_DIR / new, False
+                    self._repoint(self.folder)
+                    self._update_title()
+                if read_last() == name:
+                    remember_last(new)
+            drawer.wake()
+            self.viewport().update()
+
+        ed.done = done
+        ed.textChanged.connect(show)
+        ed.cursorPositionChanged.connect(show)
+        self._label_edit, drawer.busy, drawer.hot = ed, True, None
+        ed.show()
+        ed.setFocus()
+        show()
 
     def delete_board(self, name):
         """Убирает доску из шкафа в корзину системы (оттуда её можно вернуть)."""
         if self.drawer.busy:
             return
         folder = BOARDS_DIR / name
-        current = self.folder == folder
+        current = self.folder == folder or (name == DRAFT and self.in_draft)
         text = f"Доска «{name}» отправится в корзину."
         if current:
             text += " Она сейчас открыта: доска очистится, несохранённые правки пропадут."
@@ -5673,6 +5885,7 @@ class BoardView(QGraphicsView):
         sc.loading = False
         sc.reset_dirty()
         self.history.reset()
+        self.in_draft = False
         self.folder = None
         self.overlay_reset()
         self.resetTransform()
@@ -5698,7 +5911,8 @@ class BoardView(QGraphicsView):
             QMessageBox.critical(self, "Открытие", f"Не получилось открыть доску:\n{ex}")
             return False
         self.history.reset()
-        self.folder = folder
+        self.in_draft = folder.name == DRAFT
+        self.folder = None if self.in_draft else folder
         remember_last(folder.name)
         self._update_title()
         return True
@@ -6065,7 +6279,7 @@ def placeholder_photo():
 def add_demo(board):
     photo = board.add_card(PhotoCard(placeholder_photo()), QPointF(-20, -10), animate=True)
     note1 = board.add_card(NoteCard("Зажми колёсико мыши — вылетит меню: цвет нитки, "
-                                    "новая записка или газета, корзина."),
+                                    "новая записка или газета, корзина. F1 — шпаргалка."),
                            QPointF(-290, -60), animate=True, delay=0.10)
     note2 = board.add_card(NoteCard("Двойной клик по нитке — подпись. Зажми карточку на секунду, "
                                     "не двигая, — подсветится вся цепочка."),
