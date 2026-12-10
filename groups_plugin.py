@@ -4,7 +4,7 @@ from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPolygonF, QRadialGradient)
 
-from board import Card, hand_font
+from board import Card, clipboard_text, hand_font
 
 # приглушённые «гуашевые» цвета: под пробку, бумагу и латунь, и не путаются с красной, жёлтой и синей нитками
 PALETTE = ((84, 156, 144), (150, 98, 138), (132, 146, 76), (92, 120, 158),
@@ -930,7 +930,7 @@ class Groups:
             if c < len(t):
                 new = (t[:c] + t[c + 1:], c)
         elif e.matches(QKeySequence.StandardKey.Paste):
-            s = " ".join(QGuiApplication.clipboard().text().split())          # переводы строк — в пробелы
+            s = " ".join(clipboard_text().split())          # переводы строк — в пробелы
             s = "".join(ch for ch in s if ch.isprintable())
             if s:
                 new = (t[:c] + s + t[c:], c + len(s))

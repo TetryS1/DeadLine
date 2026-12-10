@@ -6,6 +6,7 @@
   ЛКМ по карточке      — взять и таскать
   Двойной клик по доске — новая записка; по записке — править текст; по фотке — подпись маркером
   Тащи файл-картинку в окно: под курсором повиснет полароид, отпустишь — он упадёт. Или Ctrl+V
+  Ctrl+V с текстом в буфере — под курсором падает записка с этим текстом
   Колесо — зум, правая кнопка мыши — двигать доску
   Зажатое колёсико — меню: справа цвета ниток, слева записка/газета, снизу корзина, сверху поиск
   Поиск: пишешь слова — подсвечиваются карточки с похожей подписью/текстом; кнопки-фильтры
@@ -31,13 +32,14 @@ import random
 import re
 import shutil
 import sys
+import time
 import traceback
 import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QEvent
 from PySide6.QtCore import QElapsedTimer, QFile, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QImage, QImageReader,
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QImage, QImageReader,
                            QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker, QPen,
                            QPixmap,
                            QPolygonF, QRadialGradient, QShortcut, QTextLayout, QTextOption, QTransform)
@@ -47,6 +49,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, 
                                QHBoxLayout, QMessageBox, QPlainTextEdit, QToolButton, QVBoxLayout)
 
 import paper_dialog
+from paper_dialog import PlainPasteEdit, clipboard_text
 import board_history
 import help_sheet
 
@@ -76,6 +79,7 @@ ROPE_SLACK = 6.0         # минимальный запас длины нитк
 ROPE_SLACK_EXTRA = 40.0  # добавка запаса для близких булавок (с расстоянием тает)
 ROPE_SLACK_DIST = 350.0  # масштаб расстояния, на котором эта добавка тает
 MAX_GHOSTS = 8           # сколько полароидов-"призраков" показываем при перетаскивании файлов
+MAX_PASTE = 12           # сколько картинок вставляем за один Ctrl+V (чтобы не повесить окно)
 SNAP_RADIUS = 30.0       # px на экране: в этом радиусе нитка магнитится к булавке
 HOLD_MS = 350            # сколько держать карточку, чтобы включился режим фокуса
 DROP_TIME = 0.24         # сколько новая карточка летит вниз
@@ -1185,7 +1189,7 @@ class InlineText:
             if c < len(text):
                 new = (text[:c] + text[c + 1:], c)
         elif e.matches(QKeySequence.StandardKey.Paste):
-            s = QGuiApplication.clipboard().text()
+            s = clipboard_text()
             if self.ed_multi(t):
                 s = s.replace("\r\n", "\n").replace("\r", "\n")
             else:
@@ -1572,20 +1576,30 @@ class PhotoCard(InlineText, Card):
 
     def store_image(self, img_dir):
         """Кладёт картинку в images/ доски и возвращает имя файла.
-        Файл-источник копируем как есть (без перекодирования), вставку из буфера пишем в PNG."""
+        Файл-источник копируем как есть (без перекодирования), вставку из буфера пишем в PNG.
+        Всё идёт через временный файл рядом: оборванная запись не оставит битую картинку под настоящим именем."""
         src = self.image_path
         name = f"{self.uid}{src.suffix.lower() if src is not None else '.png'}"
         dest = img_dir / name
-        if src is not None and src.is_file():
-            if src.resolve() != dest.resolve():
-                shutil.copy2(src, dest)
-        elif self.missing:
-            return name                  # не затираем ссылку на потерянный файл заглушкой
-        else:
-            ok = (self.image.save(str(dest), "PNG") if self.image is not None
-                  else self.pix.save(str(dest), "PNG"))   # крайний случай: исходник пропал
-            if not ok:
-                raise OSError(f"не удалось записать {dest}")
+        tmp = img_dir / f"{name}.tmp"
+        try:
+            if src is not None and src.is_file():
+                if src.resolve() != dest.resolve():
+                    shutil.copy2(src, tmp)
+                    replace_file(tmp, dest)
+            elif self.missing:
+                return name                  # не затираем ссылку на потерянный файл заглушкой
+            else:
+                ok = (self.image.save(str(tmp), "PNG") if self.image is not None
+                      else self.pix.save(str(tmp), "PNG"))   # крайний случай: исходник пропал
+                if not ok:
+                    raise OSError(f"не удалось записать {dest}")
+                replace_file(tmp, dest)
+        finally:
+            try:
+                tmp.unlink()                 # после удачной подмены его уже нет, после сбоя — убираем огрызок
+            except OSError:
+                pass
         self.image_path = dest
         self.image = None
         return name
@@ -2283,7 +2297,7 @@ class DossierCard(Card):
             if c < len(text):
                 new = (text[:c] + text[c + 1:], c)
         elif e.matches(QKeySequence.StandardKey.Paste):
-            s = QGuiApplication.clipboard().text()
+            s = clipboard_text()
             if t[0] != "cval":
                 s = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
             else:
@@ -3873,7 +3887,7 @@ class SearchPanel(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 8)
         lay.setSpacing(8)
-        self.edit = QLineEdit()
+        self.edit = PlainPasteEdit()
         self.edit.setPlaceholderText("Поиск по подписям и тексту…")
         self.edit.setClearButtonEnabled(True)
         self.edit.textChanged.connect(lambda _t: self.changed.emit())
@@ -4755,7 +4769,7 @@ class Drawer:
             p.drawRoundedRect(hr, 6.5, 6.5)
 
 
-class _PaperEdit(QLineEdit):
+class _PaperEdit(PlainPasteEdit):
     done = None
 
     def __init__(self, parent):
@@ -5763,8 +5777,7 @@ class BoardView(QGraphicsView):
         folder = None if name is None else BOARDS_DIR / name
         if folder is not None:
             try:
-                if not isinstance(json.loads((folder / "board.json").read_text(encoding="utf-8")), dict):
-                    raise ValueError("board.json имеет неверный формат")
+                read_board_json(folder)
             except (OSError, ValueError) as ex:              # битую доску не трогаем, пока старая ещё на месте
                 QMessageBox.critical(self, "Открытие", f"Не получилось открыть доску:\n{ex}")
                 return None
@@ -5906,7 +5919,7 @@ class BoardView(QGraphicsView):
     def load_folder(self, folder, fly=True):
         self.close_search()
         try:
-            read_board(self.scene(), self, folder, intro=True, fly=fly)
+            restored = read_board(self.scene(), self, folder, intro=True, fly=fly)
         except (OSError, ValueError) as ex:      # битый json тоже ValueError
             QMessageBox.critical(self, "Открытие", f"Не получилось открыть доску:\n{ex}")
             return False
@@ -5915,6 +5928,9 @@ class BoardView(QGraphicsView):
         self.folder = None if self.in_draft else folder
         remember_last(folder.name)
         self._update_title()
+        if restored:                             # board.json был битый — открыта прошлая копия, автосохранение его починит
+            QTimer.singleShot(0, lambda: paper_dialog.notice(
+                self, "Открытие", "Файл доски оказался повреждён, открыто предыдущее сохранение (board.json.bak)."))
         return True
 
     def closeEvent(self, e):
@@ -6020,6 +6036,46 @@ class BoardView(QGraphicsView):
         sc.mark_dirty()
         e.acceptProposedAction()
 
+    def _paste_point(self):
+        """Куда ложится вставка: под курсор, если он над доской, иначе в центр окна."""
+        vp = self.viewport()
+        pt = vp.mapFromGlobal(QCursor.pos())
+        if not vp.rect().contains(pt):
+            pt = vp.rect().center()
+        return self.mapToScene(pt)
+
+    def _paste(self):
+        """Ctrl+V: файлы-картинки -> полароиды; картинка из буфера -> полароид; просто текст -> записка."""
+        sc = self.scene()
+        clip = QGuiApplication.clipboard()
+        mime = clip.mimeData()
+        if mime is None:
+            return
+        pos = self._paste_point()
+        added, files = 0, False
+        for url in mime.urls():                                       # файлы, скопированные в проводнике
+            if not url.isLocalFile():
+                continue
+            files = True
+            if added >= MAX_PASTE:
+                break
+            path = url.toLocalFile()
+            img = read_image(path, PhotoCard.PHOTO * 2)
+            if not img.isNull():
+                sc.add_card(PhotoCard(img, path), pos + QPointF(added * 28, added * 28), animate=True)
+                added += 1
+        if files:                                                     # скопировали файлы (хоть и не картинки) — текст не трогаем
+            return
+        if mime.hasImage():
+            img = clip.image()
+            if not img.isNull():
+                sc.add_card(PhotoCard(img), pos, animate=True)
+                return
+        if mime.hasText():
+            text = clean_paste_text(clip.text())
+            if text:
+                sc.add_card(NoteCard(text), pos, animate=True)
+
     def keyPressEvent(self, e):
         if self.drawer.busy:
             return
@@ -6035,20 +6091,8 @@ class BoardView(QGraphicsView):
                 self.scene().remove_card(card, True)
             return
         if e.matches(QKeySequence.StandardKey.Paste):
-            center = self.mapToScene(self.viewport().rect().center())
-            mime = QGuiApplication.clipboard().mimeData()
-            added = 0
-            if mime.hasUrls():
-                for url in mime.urls():
-                    path = url.toLocalFile()
-                    img = read_image(path, PhotoCard.PHOTO * 2)
-                    if not img.isNull():
-                        self.scene().add_card(PhotoCard(img, path), center + QPointF(added * 28, added * 28), animate=True)
-                        added += 1
-            if not added and mime.hasImage():
-                img = QGuiApplication.clipboard().image()
-                if not img.isNull():
-                    self.scene().add_card(PhotoCard(img), center, animate=True)
+            if not (self._drawer_cursor or self.drawer.shown()):      # под шкафом вставлять некуда
+                self._paste()
             return
         super().keyPressEvent(e)
 
@@ -6057,6 +6101,77 @@ class BoardView(QGraphicsView):
 # ---------- сохранение и загрузка ----------
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
             *(f"LPT{i}" for i in range(1, 10))}
+
+
+def clean_paste_text(s):
+    """Текст из буфера -> текст записки: переводы строк по-человечески, без управляющих символов, не длиннее NOTE_MAX."""
+    s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    s = "".join(ch for ch in s if ch.isprintable() or ch == "\n")
+    s = "\n".join(line.rstrip() for line in s.split("\n"))
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    return s[:NOTE_MAX].rstrip()
+
+
+def replace_file(tmp, dest):
+    """os.replace с парой повторов: на Windows файл на миг может держать антивирус или синхронизатор."""
+    for attempt in range(5):
+        try:
+            os.replace(tmp, dest)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def atomic_write_text(path, text):
+    """Пишет файл через временный рядом: целиком, с fsync, потом подмена. Сбой посреди записи старый файл не трогает."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        replace_file(tmp, path)
+    finally:
+        try:
+            tmp.unlink()                              # после удачной подмены его уже нет
+        except OSError:
+            pass
+
+
+def save_json_atomic(path, data):
+    """board.json атомарно; прошлое (живое) сохранение остаётся рядом как board.json.bak."""
+    path = Path(path)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    if path.is_file():
+        try:
+            old = path.read_text(encoding="utf-8")
+            if isinstance(json.loads(old), dict):     # битую копию в запас не кладём, чтобы не затереть хорошую
+                atomic_write_text(path.with_name(path.name + ".bak"), old)
+        except (OSError, ValueError):
+            pass
+    atomic_write_text(path, text)
+
+
+def read_board_json(folder):
+    """(данные, из_копии). Битый board.json -> пробуем board.json.bak. Бросает OSError/ValueError, если не вышло ни там, ни там."""
+    main = folder / "board.json"
+    try:
+        data = json.loads(main.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("board.json имеет неверный формат")
+        return data, False
+    except (OSError, ValueError) as ex:
+        try:
+            data = json.loads((folder / "board.json.bak").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ex
+        if not isinstance(data, dict):
+            raise ex
+        print(f"[load] {main} не читается ({ex}), взято board.json.bak", flush=True)
+        return data, True
 
 
 def read_image(path, shrink=None):
@@ -6097,7 +6212,7 @@ def list_boards():
 
 def remember_last(name):
     try:
-        (BOARDS_DIR / ".last").write_text(name, encoding="utf-8")
+        atomic_write_text(BOARDS_DIR / ".last", name)
     except OSError:
         pass
 
@@ -6138,9 +6253,7 @@ def write_board(board, view, folder):
                   for c in board.clips],
     }
     view.overlay_save(data)                               # дополнения дописывают в файл своё
-    tmp = folder / "board.json.tmp"                       # пишем во временный и подменяем:
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, folder / "board.json")                # так сбой не убьёт старое сохранение
+    save_json_atomic(folder / "board.json", data)         # через временный файл + запасная копия .bak
     for f in img_dir.iterdir():                           # убираем картинки удалённых карточек
         if f.is_file() and f.name not in keep:
             try:
@@ -6200,9 +6313,7 @@ def read_board(board, view, folder, intro=False, fly=None):
     if fly is None:
         fly = intro                                        # по умолчанию камера летит, когда играет интро
     # сначала разбираем файл: если он битый, текущая доска остаётся нетронутой
-    data = json.loads((folder / "board.json").read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("board.json имеет неверный формат")
+    data, restored = read_board_json(folder)
     cards = sorted((d for d in data.get("cards", []) if isinstance(d, dict)),
                    key=lambda d: d.get("z", 0))
     board.loading = True
@@ -6239,6 +6350,8 @@ def read_board(board, view, folder, intro=False, fly=None):
     finally:
         board.loading = False
     board.reset_dirty()
+    if restored:
+        board.mark_dirty()                                 # диск и доска разошлись: пусть автосохранение перепишет board.json
     view.overlay_load(data)
     v = data.get("view", {})
     zoom = max(0.25, min(3.0, float(v.get("zoom", 1.0))))
@@ -6249,6 +6362,7 @@ def read_board(board, view, folder, intro=False, fly=None):
         view.resetTransform()
         view.scale(zoom, zoom)
         view.centerOn(float(cx), float(cy))
+    return restored
 
 
 def missing_photo():

@@ -1,9 +1,30 @@
 import math
 
 from PySide6.QtCore import QElapsedTimer, QPoint, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPen, QPixmap, QRadialGradient,
-                           QRegion)
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QLinearGradient, QPainter, QPen,
+                           QPixmap, QRadialGradient, QRegion)
 from PySide6.QtWidgets import QDialog, QLineEdit, QWidget
+
+def clipboard_has_files():
+    """В буфере файлы, скопированные в проводнике? (Qt отдаёт их ещё и «текстом», как список путей.)"""
+    mime = QGuiApplication.clipboard().mimeData()
+    return mime is not None and any(u.isLocalFile() for u in mime.urls())
+
+
+def clipboard_text():
+    """Текст из буфера для вставки в поле. Пути скопированных файлов в поля не вставляем."""
+    return "" if clipboard_has_files() else QGuiApplication.clipboard().text()
+
+
+class PlainPasteEdit(QLineEdit):
+    """QLineEdit, который по Ctrl+V не вставляет пути скопированных файлов."""
+
+    def keyPressEvent(self, e):
+        if e.matches(QKeySequence.StandardKey.Paste) and clipboard_has_files():
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
 
 INK = QColor("#2a2118")          # те же цвета, что у досье
 LAB = QColor("#8d3a2b")
@@ -78,7 +99,7 @@ class PaperDialog(QDialog):
         else:
             self.resize(1280, 800)
         if field is not None:
-            self.edit = QLineEdit(self)
+            self.edit = PlainPasteEdit(self)
             self.edit.setFont(_hand(16))
             self.edit.setFrame(False)
             self.edit.setText(str(field.get("text", "")))
