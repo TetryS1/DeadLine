@@ -1,26 +1,25 @@
 import math
 
 from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QPolygonF, QRadialGradient)
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QImage, QKeySequence, QLinearGradient, QPainter,
+                           QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient)
 
-from board import Card, clipboard_text, hand_font
+from board import (MENU_CLOSE, MENU_DIST, MENU_OPEN, Card, _draw_menu_object, clamp01, clipboard_text, draw_held_pin,
+                   ease_in_out, hand_font)
 
-# приглушённые «гуашевые» цвета: под пробку, бумагу и латунь, и не путаются с красной, жёлтой и синей нитками
-PALETTE = ((84, 156, 144), (150, 98, 138), (132, 146, 76), (92, 120, 158),
-           (196, 108, 84), (190, 128, 150), (128, 124, 160), (170, 130, 88))
+# прежние восемь «гуашевых» цветов, только ярче: бирюза, слива, олива, синий, терракота, розовый, сирень, охра
+PALETTE = ((74, 184, 166), (182, 102, 166), (156, 178, 70), (88, 140, 208),
+           (228, 114, 80), (226, 130, 170), (146, 132, 210), (212, 154, 78))
 PAPER = (236, 226, 196)      # цвет бумаги: малярный скотч ярлычка — смесь цвета группы с ней
 PAD_G = 26.0                 # отступ рамки от карточек (в единицах сцены)
 NAME_MAX = 40                # самое длинное название группы
 ARROW_R = 19.0               # радиус кружка-стрелки
 ARROW_MARGIN = 36.0          # как далеко от края окна стоит центр стрелки
 ARROW_GAP = 46.0             # минимальное расстояние между стрелками вдоль края
-POP_DIST, POP_R, POP_STEP = 66.0, 22.0, 46.0     # круглое меню: расстояние от курсора, радиус кнопки, угол между кнопками
 DRAG_MIN = 6.0               # на сколько надо сдвинуть мышь, чтобы это было выделение, а не клик
-AMBER = QColor(255, 214, 140)
-FLASH_TIME, GHOST_TIME, POP_OUT = 0.7, 0.55, 0.14
+FLASH_TIME, GHOST_TIME = 0.7, 0.55
 TWINE_TAN = (190, 160, 108)  # цвет пеньки; к нему подмешивается цвет группы
-TWINE_TINT = 0.40            # сколько цвета группы в бечёвке (0 — чистая пенька, 1 — цвет группы)
+TWINE_TINT = 0.82            # сколько цвета группы в бечёвке (0 — чистая пенька, 1 — цвет группы)
 TWINE_OCTAGON = False         # False — рамка прямоугольная, 4 булавки; True — восьмиугольник по карточкам, до 8 булавок
 TWINE_W = 3.6                # толщина бечёвки (px сцены, масштабируется вместе с доской)
 PIN_R = 7.5                  # радиус шляпки булавки
@@ -228,12 +227,16 @@ class Group:
         self.prev_ci, self.cfade = ci, 0.0  # плавная смена цвета
         self.arr = 0.0                      # стрелка: 0 нет .. 1 есть
         self.ping = 1.0                     # кольцо вокруг стрелки 0 -> 1 (1 — не идёт)
+        self.rope = None                    # (ключ, готовый контур бечёвки)
+        self.pre = None                     # примерка цвета: курсор над мотком в меню
         self.hot_tab = 0.0
         self.hot_arrow = 0.0
         self.tab_w = None                   # ширина ярлычка, едет за текстом
         self.tab_tw = 0.0
 
     def color(self, a=255):
+        if self.pre is not None:
+            return pal(self.pre, a)
         if self.cfade > 0.0:
             k = self.cfade * self.cfade * (3.0 - 2.0 * self.cfade)
             a1, b1 = PALETTE[self.prev_ci % len(PALETTE)], PALETTE[self.ci % len(PALETTE)]
@@ -247,7 +250,7 @@ class Group:
 
     def ui_color(self, a=255):
         """Тот же цвет, но светлее: для стрелок и меню на тёмном фоне, где приглушённый тон терялся бы."""
-        c = self.color(255).lighter(150)
+        c = self.color(255).lighter(130)
         c.setAlpha(max(0, min(255, int(a))))
         return c
 
@@ -267,15 +270,161 @@ class Flash:
         self.card, self.ci, self.kind, self.t = card, ci, kind, 0.0
 
 
+class Item:
+    def __init__(self, kind, angle, group=None, ci=0, born=None, width=0.0):
+        self.kind, self.angle, self.group, self.ci, self.width = kind, angle, group, ci, width
+        self.born = ((angle + 580) % 360) * 0.0007 if born is None else born     # вылетают волной по кругу
+        self.hot = 0.0
+
+
 class Popup:
-    def __init__(self, items, origin, group=None):
-        self.items, self.origin, self.group = items, QPointF(origin), group
+    """Меню в стиле радиального: предметы вокруг булавки. Пока кнопка зажата (fresh) — выбор взмахом,
+    когда меню просто висит — только прямым попаданием по предмету."""
+
+    def __init__(self, center, origin, items=(), group=None, fresh=False):
+        self.items, self.gone = list(items), []             # gone: ярлычки прошлой страницы, ещё тают
+        self.center, self.origin, self.cursor = QPointF(center), QPointF(origin), QPointF(origin)
+        self.tip = QPointF(center)
+        self.group, self.fresh = group, fresh
+        self.pool, self.page = [], 0                        # группы для «добавить» и номер страницы
         self.hover = None
-        self.base = -90.0                   # куда раскрывается меню: вверх (-90) или вниз (90)
-        self.el = 0.0                       # сколько секунд открыто
+        self.el = 0.0
         self.closing = False
-        self.out = 0.0                      # закрытие 0 -> 1
+        self.out = 0.0
         self.chosen = None
+
+    def pos(self, it, dist=MENU_DIST):
+        a = math.radians(it.angle)
+        dx, dy = math.cos(a) * dist, math.sin(a) * dist
+        if it.kind == "add":                                # ярлычки растут наружу и не лезут на предметы
+            dx = max(dx, (30.0 + it.width / 2.0) * dist / MENU_DIST)
+        return QPointF(self.center.x() + dx, self.center.y() + dy)
+
+    def hit(self, p):
+        if not self.fresh:
+            for it in self.items:
+                q = self.pos(it)
+                dx, dy = p.x() - q.x(), p.y() - q.y()
+                if (abs(dx) <= it.width / 2 + 6 and abs(dy) <= 20) if it.kind == "add" else math.hypot(dx, dy) <= 28:
+                    return it
+            return None
+        dx, dy = p.x() - self.origin.x(), p.y() - self.origin.y()
+        if math.hypot(dx, dy) <= 28:
+            return None
+        a = math.degrees(math.atan2(dy, dx))
+        near = [(abs((a - it.angle + 540) % 360 - 180), i) for i, it in enumerate(self.items)]
+        d, i = min(near)
+        return self.items[i] if d < 28 else None
+
+
+# --- предметы меню ---
+_sprites = {}
+
+
+def _spool(q, color):
+    q.fillRect(QRectF(-14, -19, 28, 7), QColor("#c99a5b"))
+    q.fillRect(QRectF(-11, -12, 22, 24), color)
+    q.setPen(QPen(QColor(0, 0, 0, 68), 1.2))
+    for y in range(-12, 8, 5):
+        q.drawLine(QPointF(-11, y), QPointF(11, y + 4))
+    q.fillRect(QRectF(-14, 12, 28, 7), QColor("#a87a40"))
+
+
+def _stroke(q, a, b, color, w):
+    q.setPen(QPen(QColor(color), w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    q.drawLine(QPointF(*a), QPointF(*b))
+
+
+def _frame(q, left, top, w, h, color, gap=False):
+    """Мини-группа, как на доске: рамка из бечёвки с булавками по углам. gap — разрыв в правой стороне."""
+    right, bottom = left + w, top + h
+    lines = [((left, top), (right, top)), ((left, top), (left, bottom)), ((left, bottom), (right, bottom))]
+    if gap:
+        lines += [((right, top), (right, top + 4)), ((right, bottom - 4), (right, bottom))]
+    else:
+        lines.append(((right, top), (right, bottom)))
+    for a, b in lines:
+        _stroke(q, a, b, color, 3.2)
+    q.setPen(Qt.PenStyle.NoPen)
+    q.setBrush(QColor("#c62828"))
+    for x in (left, right):
+        for y in (top, bottom):
+            q.drawEllipse(QPointF(x, y), 3.0, 3.0)
+
+
+def _draw_object(q, kind, ci, text):
+    if kind == "add":                                       # бумажный ярлычок с полоской цвета группы
+        f = hand_font(11)
+        w = QFontMetrics(f).horizontalAdvance(text) + 34
+        q.fillRect(QRectF(-w / 2, -14, w, 28), QColor("#efe4c0"))
+        q.fillRect(QRectF(-w / 2, -14, 8, 28), pal(ci))
+        q.setFont(f)
+        q.setPen(QColor("#2b2418"))
+        q.drawText(QRectF(-w / 2 + 8, -14, w - 8, 28), Qt.AlignmentFlag.AlignCenter, text)
+    elif kind in ("color", "paint"):
+        _spool(q, pal(ci))
+    elif kind == "new":                                     # моток пеньки и стикер с плюсом
+        _spool(q, QColor("#be9f6c"))
+        q.fillRect(QRectF(5, 3, 17, 17), QColor("#f5e28c"))
+        _stroke(q, (9, 11.5), (18, 11.5), "#5a4a20", 2.4)
+        _stroke(q, (13.5, 7), (13.5, 16), "#5a4a20", 2.4)
+    elif kind == "pull":                                    # карточка выезжает из рамки группы
+        _frame(q, -21, -16, 24, 32, QColor("#d8bd84"), gap=True)
+        q.fillRect(QRectF(-9, -9, 17, 18), QColor("#f6efd8"))
+        for y in (-3, 3):
+            _stroke(q, (-5, y), (4, y), "#6a5a3a", 1.6)
+        for a, b in (((11, 0), (23, 0)), ((18, -6), (23, 0)), ((18, 6), (23, 0))):
+            _stroke(q, a, b, "#ffffff", 3.2)
+    elif kind == "cut":                                     # рамка группы летит в ведро
+        _draw_menu_object(q, "trash", "")
+        q.save()
+        q.translate(3, -23)
+        q.rotate(16)
+        _frame(q, -11, -7, 22, 14, pal(ci))
+        q.restore()
+    elif kind == "more":                                    # стопка ярлычков
+        for i, c in ((2, "#c9bb92"), (1, "#ddd0a8"), (0, "#efe4c0")):
+            q.fillRect(QRectF(-19 + i * 4, -6 - i * 7, 34, 18), QColor(c))
+        _stroke(q, (-12, 3), (9, 3), "#2b2418", 2)
+    elif kind == "ren":
+        _draw_menu_object(q, "rename", "")                  # тот же карандаш, что в меню доски
+
+
+def _sprite(kind, ci, text, dpr):
+    """Предмет с мягкой тенью на поле 190x70, рисуется один раз."""
+    res = max(2.0, dpr * 1.5)
+    key = (kind, ci, text, res)
+    pm = _sprites.get(key)
+    if pm is not None:
+        return pm
+    w, h = round(190 * res), round(70 * res)
+
+    def blank():
+        img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        return img
+
+    art = blank()
+    q = QPainter(art)
+    q.setRenderHint(QPainter.RenderHint.Antialiasing)
+    q.translate(w / 2, h / 2)
+    q.scale(res, res)
+    _draw_object(q, kind, ci, text)
+    q.end()
+    sil = art.copy()
+    q = QPainter(sil)
+    q.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    q.fillRect(sil.rect(), QColor(0, 0, 0, 135))
+    q.end()
+    for sw, sh in ((round(w / res / 2.5), round(h / res / 2.5)), (w, h)):     # дешёвое размытие
+        sil = sil.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    out = blank()
+    q = QPainter(out)
+    q.drawImage(QPointF(2.3 * res, 3.5 * res), sil)
+    q.drawImage(QPointF(0, 0), art)
+    q.end()
+    pm = _sprites[key] = QPixmap.fromImage(out)
+    return pm
 
 
 class Groups:
@@ -312,7 +461,8 @@ class Groups:
         self._under = hasattr(sc, "under")  # в board.py есть хук «под карточками»: бечёвка лежит на пробке
         if self._under:
             sc.under.append(self.paint_under)
-        sc.changed.connect(self._on_changed)
+        if not getattr(view, "_gl", False):
+            sc.changed.connect(self._on_changed)
 
     # ------------------------------------------------------------------ данные
     def _scene(self):
@@ -566,10 +716,16 @@ class Groups:
         for f in self.flashes:
             f.t += dt / FLASH_TIME
         self.flashes = [f for f in self.flashes if f.t < 1.0 and f.card.scene() is not None]
-        if self.popup is not None:
-            self.popup.el += dt
+        pop = self.popup
+        if pop is not None:
+            pop.el += dt
+            for it in pop.items:
+                it.hot += ((1.0 if it is pop.hover else 0.0) - it.hot) * ex(22.0)
+            goal = pop.pos(pop.hover) if pop.hover is not None else pop.cursor
+            pop.tip += (goal - pop.tip) * ex(22.0)
+            pop.gone = [(it, t0) for it, t0 in pop.gone if pop.el - t0 < 0.14]
         for pop in self.leaving:
-            pop.out += dt / POP_OUT
+            pop.out += dt / MENU_CLOSE
         self.leaving = [pop for pop in self.leaving if pop.out < 1.0]
         if self.sel_fade is not None:
             self.sel_fade[1] += dt / 0.22
@@ -628,14 +784,16 @@ class Groups:
                 return True
             self._end_edit(True)                              # клик мимо — ввод закончен, клик идёт дальше
         if e.button() != Qt.MouseButton.LeftButton:
+            if self.popup is not None:                       # колёсико откроет меню доски — наше убираем
+                self._close_popup()
             return False
         pos = e.position()
         self._press, self._selecting = None, False
         if self.popup is not None:
-            i = self._popup_at(pos)
-            if i is not None:
+            it = self.popup.hit(pos)
+            if it is not None:
                 self._swallow = True
-                self._popup_choose(i)
+                self._popup_choose(it)
                 return True
             self._close_popup()                              # щёлкнули мимо — меню закрылось, клик идёт дальше
         a = self._arrow_at(pos)
@@ -671,13 +829,20 @@ class Groups:
                     self.band = QRectF(self._press, pos).normalized()
                     self._kick()
                     return True
-        ph = self._popup_at(pos) if self.popup is not None else None
+        pop = self.popup
+        if pop is not None:
+            pop.cursor = QPointF(pos)
+            h = pop.hit(pos)
+            if h is not pop.hover:
+                pop.hover = h
+                if pop.group is not None:                    # примеряем цвет прямо на бечёвке
+                    pop.group.pre = h.ci if h is not None and h.kind == "color" else None
+                self._kick()
+            if pop.fresh:
+                return True
         ha = self._arrow_at(pos)
         ht = self._tab_at(pos)
         changed = False
-        if self.popup is not None and ph != self.popup.hover:
-            self.popup.hover = ph
-            changed = True
         if ha is not self._hover_arrow or ht is not self._hover_tab:
             self._hover_arrow, self._hover_tab = ha, ht
             changed = True
@@ -689,6 +854,12 @@ class Groups:
         if e.button() != Qt.MouseButton.LeftButton:
             return False
         swallow, self._swallow = self._swallow, False
+        pop = self.popup
+        if pop is not None and pop.fresh:                    # отпустили после взмаха — выбор; нет — меню висит
+            it = pop.hit(e.position())
+            pop.fresh = False
+            if it is not None:
+                self._popup_choose(it)
         was, self._selecting, self._press = self._selecting, False, None
         band, self.band = self.band, None
         if was and band is not None:
@@ -744,32 +915,59 @@ class Groups:
             self._kick()
             return
         sel_uids = {c.uid for c in sel}
-        items = [("new", None)]
-        for g in self.groups[:6]:
-            if not sel_uids <= g.uids:                       # в эту группу есть что добавить
-                items.append(("add", g))
+        area = self._bbox(sel).center()
+
+        def far(g):
+            cards = self.members(g)
+            if not cards:
+                return 1e18
+            d = self._bbox(cards).center() - area
+            return math.hypot(d.x(), d.y())
+
+        pool = sorted((g for g in self.groups if not sel_uids <= g.uids), key=far)
+        maxw = max((self._tag(g)[1] for g in pool), default=0)
+        items = [Item("new", 180)]
+        if len(pool) > 3:
+            items.append(Item("more", 270))
         if any(self.is_grouped(c) for c in sel):
-            items.append(("remove", None))
+            items.append(Item("pull", 90))
+        pop = Popup(self._clamp(pos, max(118.0, 34.0 + maxw * 1.1)), pos, items)
+        pop.pool = pool
+        self._fill_page(pop)
         self.sel = sel
-        self._show_popup(Popup(items, pos))
+        self._show_popup(pop)
+
+    def _tag(self, g):
+        fm = QFontMetrics(self._tab_font())
+        text = fm.elidedText(g.name, Qt.TextElideMode.ElideRight, 130)
+        return text, fm.horizontalAdvance(text) + 34
+
+    def _fill_page(self, pop, again=False):
+        """Ставит ярлычки текущей страницы. Остальные предметы меню не трогаются."""
+        pop.gone += [(it, pop.el) for it in pop.items if it.kind == "add"]
+        pop.items = [it for it in pop.items if it.kind != "add"]
+        for i, g in enumerate(pop.pool[pop.page * 3:pop.page * 3 + 3]):
+            pop.items.append(Item("add", (-40, 0, 40)[i], g, g.ci, pop.el + i * 0.04 if again else None, self._tag(g)[1]))
+
+    def _clamp(self, pos, right=118.0):
+        r = self.view.viewport().rect()
+        return QPointF(max(118.0, min(r.width() - right, pos.x())), max(118.0, min(r.height() - 118.0, pos.y())))
 
     def _open_group_popup(self, g, pos):
         self.sel = []
-        self._show_popup(Popup([("rename", g), ("color", g), ("disband", g)], pos, g))
+        items = [Item("paint", 0, g, g.ci), Item("ren", 180, g), Item("cut", 90, g, g.ci)]
+        self._show_popup(Popup(self._clamp(pos), pos, items, g, fresh=True))
 
     def _show_popup(self, pop):
-        r = self.view.viewport().rect()
-        o = pop.origin
-        o.setX(max(POP_DIST + POP_R + 6, min(r.width() - POP_DIST - POP_R - 6, o.x())))
-        pop.base = -90.0 if o.y() >= POP_DIST + POP_R + 14 else 90.0     # у верхнего края меню раскрывается вниз
-        o.setY(max(30.0, min(r.height() - 30.0, o.y())))
         self.popup = pop
         self._kick()
 
     def _close_popup(self, chosen=None, keep_sel=False):
         pop = self.popup
         if pop is not None:
-            pop.closing, pop.chosen, pop.hover = True, chosen, None
+            if pop.group is not None:
+                pop.group.pre = None
+            pop.closing, pop.chosen = True, chosen
             self.leaving.append(pop)
             self.popup = None
         if self.sel and not keep_sel:
@@ -777,38 +975,30 @@ class Groups:
             self.sel = []
         self._kick()
 
-    def _item_center(self, pop, i, scale=1.0):
-        n = len(pop.items)
-        a = math.radians(pop.base + (i - (n - 1) / 2.0) * POP_STEP)
-        return QPointF(pop.origin.x() + math.cos(a) * POP_DIST * scale, pop.origin.y() + math.sin(a) * POP_DIST * scale)
-
-    def _popup_at(self, pos):
+    def _popup_choose(self, it):
         pop = self.popup
-        if pop is None:
-            return None
-        for i in range(len(pop.items)):
-            c = self._item_center(pop, i)
-            if math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= POP_R + 3:
-                return i
-        return None
-
-    def _popup_choose(self, i):
-        kind, g = self.popup.items[i]
-        sel = list(self.sel)
-        grp = self.popup.group
-        self._close_popup(chosen=i, keep_sel=True)
+        if it.kind == "more":                                # листаем: меню на месте, меняются только ярлычки
+            pop.page = (pop.page + 1) % ((len(pop.pool) + 2) // 3)
+            self._fill_page(pop, again=True)
+            self._kick()
+            return
+        sel, grp = list(self.sel), pop.group
+        self._close_popup(chosen=it, keep_sel=True)
         self.sel = []                                        # у выбранного действия своя анимация, выделение гасим
-        if kind == "new":
+        if it.kind == "new":
             QTimer.singleShot(0, lambda: self._new_group(sel))   # диалог — уже после обработки мыши
-        elif kind == "add":
-            self._move_cards(sel, g)
-        elif kind == "remove":
+        elif it.kind == "add":
+            self._move_cards(sel, it.group)
+        elif it.kind == "pull":
             self._move_cards(sel, None)
-        elif kind == "rename":
+        elif it.kind == "ren":
             QTimer.singleShot(0, lambda: self._rename(grp))
-        elif kind == "color":
-            self._recolor(grp)
-        elif kind == "disband":
+        elif it.kind == "paint":                             # на том же месте раскладываются мотки
+            items = [Item("color", i * 45 - 90, grp, i) for i in range(len(PALETTE))]
+            self._show_popup(Popup(pop.center, pop.center, items, grp))
+        elif it.kind == "color":
+            self._set_color(grp, it.ci)
+        elif it.kind == "cut":
             self._disband(grp)
 
     # ------------------------------------------------------------------ действия
@@ -961,17 +1151,11 @@ class Groups:
         self.ed_caret = best
         self._touch_ed()
 
-    def _recolor(self, g):
-        if g not in self.groups:
-            return
-        used = {x.ci for x in self.groups if x is not g}
-        for k in range(1, len(PALETTE) + 1):                 # следующий по кругу цвет, который ещё не занят другой группой
-            ci = (g.ci + k) % len(PALETTE)
-            if ci not in used:
-                g.prev_ci, g.ci, g.cfade = g.ci, ci, 1.0
-                g.wob = max(g.wob, 0.7)
-                break
-        self._changed()
+    def _set_color(self, g, ci):
+        if g in self.groups and g.ci != ci:
+            g.ci, g.cfade = ci, 0.0                          # цвет уже примерен под курсором — без перелива
+            g.wob = max(g.wob, 0.7)
+            self._changed()
 
     def _disband(self, g):
         if g in self.groups:
@@ -997,8 +1181,9 @@ class Groups:
 
     # ------------------------------------------------------------------ рисование
     def paint(self, p, r):
-        self._prune()
-        self._sync()
+        if not self._under:
+            self._prune()
+            self._sync()
         v = self.view
         vt = v.viewportTransform()
         r = v.viewport().rect()
@@ -1019,16 +1204,17 @@ class Groups:
             p.setBrush(QColor(255, 214, 140, 26))
             p.drawRect(self.band)
         for pop in self.leaving:
-            self._paint_popup(p, pop)
+            self._paint_popup(p, pop, r)
         if self.popup is not None:
-            self._paint_popup(p, self.popup)
+            self._paint_popup(p, self.popup, r)
         if self._busy():
             self._ensure_timer()                              # что-то ещё движется (булавки догоняют карточки) — таймер должен идти
 
     def paint_tabs(self, p, r):
         """Ярлычки: рисуются до ящика и блокнота, чтобы те их перекрывали."""
-        self._prune()
-        self._sync()
+        if not self._under:
+            self._prune()
+            self._sync()
         vt = self.view.viewportTransform()
         area = QRectF(self.view.viewport().rect())
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1098,7 +1284,7 @@ class Groups:
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(0, 0, 0, 62), w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.drawPath(path.translated(3.0, 5.0))
-        dark = col.darker(165)
+        dark = col.lighter(190) if col.lightness() < 70 else col.darker(165)     # на чёрной витки светлые
         p.setPen(QPen(dark, w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.drawPath(path)
         p.setPen(QPen(col, w * 0.62, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -1106,8 +1292,9 @@ class Groups:
         twist = QPen(dark, w * 0.62)
         twist.setDashPattern([0.45, 1.35])
         twist.setCapStyle(Qt.PenCapStyle.FlatCap)
-        p.setPen(twist)
-        p.drawPath(path)
+        if p.transform().m11() >= 0.55:                  # на отдалении витки не видны, а пунктир дорогой
+            p.setPen(twist)
+            p.drawPath(path)
 
     @staticmethod
     def _draw_pin(p, x, y, col, ps, age, hot=0.0):
@@ -1139,8 +1326,11 @@ class Groups:
         if not QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)).adjusted(-40, -40, 40, 40).intersects(rect):
             return
         hot = g.hot_tab
-        poly = twine_polyline(g.p, g.cen, g.wob, g.wt)
-        path = path_upto(poly, g.front if g.born < 1.0 else 1.0)
+        front = g.front if g.born < 1.0 else 1.0
+        key = (tuple(map(tuple, g.p)), g.cen, g.wob, g.wt, front)
+        if g.rope is None or g.rope[0] != key:
+            g.rope = (key, path_upto(twine_polyline(g.p, g.cen, g.wob, g.wt), front))
+        path = g.rope[1]
         self._draw_rope(p, path, g.twine_color(hot), 1.0 + 0.15 * hot)
         col = g.color()
         for i in range(8):
@@ -1361,80 +1551,64 @@ class Groups:
             p.drawPolygon(vt.map(QPolygonF(c.mapToScene(QRectF(-2, -2, c.w + 4, c.h + 4)))))
 
     # --- круглое меню ---
-    def _paint_popup(self, p, pop):
-        if pop.closing:
-            k = ease_out(pop.out)
-            alpha, grow = 1.0 - k, 1.0 - 0.25 * k
-        else:
-            alpha, grow = 1.0, 1.0
+    def _paint_popup(self, p, pop, r):
+        cl = ease_in_out(clamp01(pop.out))
+        c = pop.center
+        dpr = p.device().devicePixelRatioF()
         p.save()
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 214, 140, int(150 * alpha)))
-        p.drawEllipse(pop.origin, 3.0, 3.0)
-        for i, (kind, g) in enumerate(pop.items):
-            prog = ease_back((pop.el - i * 0.035) / 0.17) if not pop.closing else 1.0   # кнопки вылетают по очереди
-            c = self._item_center(pop, i, max(0.0, prog) * grow)
-            hot = pop.hover == i
-            scl = 1.0
-            if pop.closing and pop.chosen == i:               # выбранная чуть вырастает и тает вместе со всеми
-                scl = 1.0 + 0.45 * ease_out(pop.out)
-            elif hot:
-                scl = 1.08
-            p.setOpacity(max(0.0, min(1.0, min(1.0, prog * 1.6) * alpha)))
-            ring = g.ui_color(255) if (g is not None and kind == "add") else AMBER
-            r = POP_R * scl * max(0.0, min(1.0, prog if prog < 1.0 else 1.0)) ** 0.5
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, 70))
-            p.drawEllipse(c + QPointF(1.5, 2.5), r, r)
-            p.setBrush(QColor(52, 42, 30, 240) if hot else QColor(28, 22, 16, 225))
-            p.setPen(QPen(ring, 2.6 if hot else 1.8))
-            p.drawEllipse(c, r, r)
-            self._icon(p, kind, g, c, scl * max(0.0, min(1.0, prog)))
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.setOpacity(clamp01(pop.el / 0.18) * (1.0 - cl))           # доска вокруг темнеет
+        dim = QRadialGradient(c, 150)
+        for stop, a in ((0.0, 170), (20 / 150, 170), (1.0, 0)):
+            dim.setColorAt(stop, QColor(0, 0, 0, a))
+        p.fillRect(QRectF(r), dim)
+
+        p.setOpacity(1.0 - cl)                                      # нитка от булавки за курсором
+        h = pop.hover
+        if h is not None and h.kind in ("color", "add"):
+            col = pal(h.ci)
+        else:
+            col = pop.group.color() if pop.group is not None else QColor(*TWINE_TAN)
+        tip = pop.tip + (c - pop.tip) * cl
+        path = QPainterPath(c)
+        path.quadTo((c + tip) / 2 + QPointF(0, 20), tip)
+        p.setPen(QPen(col, 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+        for it, t0 in pop.gone:                                     # прошлая страница прячется в булавку
+            k = clamp01((pop.el - t0) / 0.14)
+            self._draw_item(p, it, pop.pos(it, MENU_DIST * (1.0 - 0.5 * k)), 1.0 - k, (1.0 - k) * (1.0 - cl), dpr)
+        for it in pop.items:
+            chosen = pop.closing and it is pop.chosen
+            u = clamp01((pop.el - it.born) / MENU_OPEN)
+            grow = 1 + 2.2 * (u - 1) ** 3 + 1.2 * (u - 1) ** 2
+            pulse = 1.0 + math.sin(cl * math.pi) * 0.25 if chosen else 1.0 - cl
+            scale = grow * (1.0 + it.hot * (0.2 if it.kind == "add" else 0.4)) * pulse
+            pos = pop.pos(it, MENU_DIST * grow * (1.0 if chosen else 1.0 - cl))
+            self._draw_item(p, it, pos, scale, 1.0 - cl ** 3 if chosen else 1.0 - cl, dpr)
+            if it.kind == "color" and pop.group.ci == it.ci:        # точка под нынешним цветом
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("white"))
+                p.drawEllipse(pos + QPointF(0, 28), 3.5 * clamp01(grow), 3.5 * clamp01(grow))
+
+        p.setOpacity(1.0 - cl)
+        p.translate(c)
+        draw_held_pin(p, 1.0)
         p.restore()
 
-    @staticmethod
-    def _icon(p, kind, g, c, scale=1.0):
+    def _draw_item(self, p, it, pos, scale, alpha, dpr):
+        if scale <= 0.01 or alpha <= 0.01:
+            return
+        text = self._tag(it.group)[0] if it.kind == "add" else ""
+        ci = it.group.ci if it.kind == "paint" else it.ci
+        sprite = _sprite(it.kind, ci, text, dpr)
         p.save()
-        p.translate(c)
+        p.setOpacity(min(1.0, alpha))
+        p.translate(pos - QPointF(0, it.hot * 6))
+        p.rotate(math.degrees(math.sin(it.angle) * (0.03 if it.kind == "add" else 0.12) * (1.0 - it.hot)))
         p.scale(scale, scale)
-        col = AMBER
-        pen = QPen(col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        dash = QPen(col, 1.6, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        if kind == "new":                                    # штриховая рамка с плюсом
-            p.setPen(dash)
-            p.drawRoundedRect(QRectF(-10, -8, 20, 16), 4, 4)
-            p.setPen(pen)
-            p.drawLine(QPointF(-4, 0), QPointF(4, 0))
-            p.drawLine(QPointF(0, -4), QPointF(0, 4))
-        elif kind == "add":                                  # кружок цвета группы с плюсом
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(g.ui_color())
-            p.drawEllipse(QPointF(0, 0), 9, 9)
-            p.setPen(QPen(QColor(24, 20, 16), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(QPointF(-4, 0), QPointF(4, 0))
-            p.drawLine(QPointF(0, -4), QPointF(0, 4))
-        elif kind == "remove":                               # рамка со стрелкой наружу
-            p.setPen(dash)
-            p.drawRoundedRect(QRectF(-10, -8, 14, 16), 4, 4)
-            p.setPen(pen)
-            p.drawLine(QPointF(-3, 0), QPointF(10, 0))
-            p.drawLine(QPointF(6, -4), QPointF(10, 0))
-            p.drawLine(QPointF(6, 4), QPointF(10, 0))
-        elif kind == "rename":                               # карандаш
-            p.setPen(QPen(col, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(QPointF(-5, 5), QPointF(5, -5))
-            p.setPen(pen)
-            p.drawLine(QPointF(-8, 8), QPointF(-6, 6))
-        elif kind == "color":                                # три цветных точки
-            p.setPen(Qt.PenStyle.NoPen)
-            for k, (dx, dy) in enumerate(((-5, 4), (5, 4), (0, -5))):
-                p.setBrush(QColor(*PALETTE[(k * 3) % len(PALETTE)]))
-                p.drawEllipse(QPointF(dx, dy), 4.6, 4.6)
-        elif kind == "disband":                              # крест: группа распадается
-            p.setPen(QPen(QColor(240, 120, 110), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(QPointF(-6, -6), QPointF(6, 6))
-            p.drawLine(QPointF(6, -6), QPointF(-6, 6))
+        p.drawPixmap(QRectF(-95, -35, 190, 70), sprite, QRectF(sprite.rect()))
         p.restore()
 
 

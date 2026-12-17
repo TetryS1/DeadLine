@@ -1,0 +1,9 @@
+boards/
+build/
+dist/
+release/
+__pycache__/
+*.log
+release.py
+release.bat
+Board.spec

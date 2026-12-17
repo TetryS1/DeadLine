@@ -70,9 +70,15 @@ THREAD_COLORS = {
     "yellow": {"base": "#d9a521", "hover": "#ffd54a", "glow": (255, 225, 110), "name": "Жёлтая"},
     "blue":   {"base": "#2f5fb3", "hover": "#5b8dee", "glow": (110, 170, 255), "name": "Синяя"},
 }
-MENU_R = 22              # радиус кружков меню на колёсике (px экрана)
-MENU_DIST = 76           # на сколько они разлетаются от курсора
-MENU_ARC = 40            # разброс кнопок по дуге (градусы): и справа (цвета), и слева (карточки) — зеркально
+MENU_DIST = 84           # на сколько предметы меню разлетаются от центра (px экрана)
+MENU_ARC = 40            # разброс по дуге (градусы): и справа (цвета), и слева (карточки) — зеркально
+MENU_DEAD = 28           # пока курсор не отъехал от точки нажатия дальше — ничего не выбрано
+MENU_SPREAD = 28         # на сколько градусов можно промахнуться мимо предмета
+MENU_EDGE = 105          # центр меню не ближе этого к краю окна
+MENU_OPEN = 0.26         # вылет одного предмета (с)
+MENU_CLOSE = 0.26        # закрытие меню и полёт карточки в ведро (с)
+MENU_SPOOL = {"red": "#c62d36", "yellow": "#ffd23f", "blue": "#3d73d1"}   # намотка на катушках и нитка меню
+FLY_TIME = 0.46          # новая карточка летит из меню на доску (с)
 SAG_MAX = 200.0          # максимальный провис нитки (px)
 SAG_RATIO = 0.42         # провис не больше этой доли расстояния между булавками: дальше нитка просто укорачивается
 ROPE_SLACK = 6.0         # минимальный запас длины нитки при создании (px)
@@ -221,6 +227,60 @@ def draw_pin(p, x, y, hot=False, glow=(255, 170, 80)):
     g.setColorAt(1.0, QColor("#6d0000"))
     p.setBrush(g)
     p.drawEllipse(QPointF(x, y), r, r)
+
+
+def draw_held_pin(p, h, squash=1.0):
+    """Булавка с центром в (0, 0) на высоте h: 0 — воткнута (как на карточке), 1 — висит в центре меню."""
+    k = (1.0 + 0.23 * h) * squash
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(0, 0, 0, 80))
+    p.drawEllipse(QPointF(2 + 3 * h, 3 + 5 * h), 6.5 * k, 6.5 * k)
+    p.save()
+    p.translate(0, -9 * max(0.0, h - 1.0))           # замах перед уколом
+    p.scale(k, k)
+    g = QRadialGradient(QPointF(-2, -2), 9)
+    g.setColorAt(0.0, QColor("#ff9a8f"))
+    g.setColorAt(0.45, QColor("#c62828"))
+    g.setColorAt(1.0, QColor("#6d0000"))
+    p.setBrush(g)
+    p.drawEllipse(QPointF(0, 0), 6.5, 6.5)
+    p.restore()
+
+
+class FlyPin(QGraphicsItem):
+    """Булавка из центра меню: стоит на месте, пока карточка подлетает под неё, и прикалывает её."""
+
+    def __init__(self, zoom):
+        super().__init__()
+        self.zoom = zoom
+        self.k = 0.0
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.advance_to(0.0)
+
+    def boundingRect(self):
+        return QRectF(-30, -30, 60, 60)
+
+    def advance_to(self, k):
+        self.k = k
+        u = ease_in_out(min(1.0, k * FLY_TIME / MENU_CLOSE))     # от экранного размера меню к размеру на доске
+        self.setScale((1.0 - u) / self.zoom + u)
+        self.update()
+
+    def paint(self, p, option, widget=None):
+        k = self.k
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        h, squash = 1.0, 1.0
+        if k >= 0.84:                                             # воткнулась
+            v = (k - 0.84) / 0.16
+            h, squash = 0.0, 1.0 - 0.18 * math.sin(v * math.pi)
+            p.setPen(QPen(QColor(60, 30, 10, int(150 * (1.0 - v))), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(0, 0), 7 + 16 * v, 7 + 16 * v)  # кольцо от укола
+        elif k >= 0.75:                                           # удар вниз
+            h = 1.9 * (1.0 - ((k - 0.75) / 0.09) ** 2)
+        elif k >= 0.58:                                           # замах
+            h = 1.0 + 0.9 * ease_in_out((k - 0.58) / 0.17)
+        draw_held_pin(p, h, squash)
 
 
 def hand_font(size):
@@ -572,6 +632,9 @@ class Card(QGraphicsObject):
 
     moved = Signal()   # пригодится для ниток на следующем этапе
     kind = ""          # тип карточки для фильтра поиска: note / news / photo
+    fly_from = None    # откуда карточка вылетает (точка сцены), пока летит из меню
+    die_into = None    # куда улетает при удалении (точка сцены) — ведро в меню
+    _fly_pin = None    # булавка, которая ждёт карточку, летящую из меню
 
     def search_text(self):
         return ""
@@ -629,6 +692,15 @@ class Card(QGraphicsObject):
         self.setAcceptHoverEvents(True)
         # при сдвиге доски карточка только едет: готовую картинку переиспользуем, а не рисуем заново
         self.setCacheMode(ITEM_CACHE_MODE)
+
+    def paint_pin(self, p):
+        if self.fly_from is None:                    # пока летит из меню, булавка отдельно ждёт на месте
+            draw_pin(p, self.w / 2, PIN_Y, self.pin_hot or self.pin_snap, self.pin_glow())
+
+    def drop_fly_pin(self):
+        pin, self._fly_pin = self._fly_pin, None
+        if pin is not None and pin.scene() is not None:
+            pin.scene().removeItem(pin)
 
     # позиция булавки в координатах сцены (она же центр вращения — не двигается при наклоне)
     def pin_pos(self):
@@ -871,6 +943,11 @@ class Card(QGraphicsObject):
         if self.dragging:
             self._restore_threads()
         self.die_t, self.die_l0 = 0.0, self.lift
+        if self.die_into is not None:
+            self._die_start = (self.pos() + QPointF(self.w / 2, self.h / 2), self.rotation())
+            z = self.scene().bump_z()                   # в ведро летит поверх соседей
+            self.setZValue(z)
+            self.shadow.setZValue(z - 0.5)
         self.dragging = self.carried = self.threading = False
         self.set_pin_hot(False)
         self.set_pin_snap(False)
@@ -879,7 +956,76 @@ class Card(QGraphicsObject):
         self.setAcceptHoverEvents(False)
         self.unsetCursor()
 
+    # --- появление из меню: подлетает под булавку, и та её прикалывает ---
+    def start_fly(self, src, arc, zoom):
+        self._final_pos = QPointF(self.pos())
+        self.fall, self.fall_delay = 0.0, 0.0
+        self.falling = True
+        self.fly_from, self._fly_arc = QPointF(src), arc
+        self._fly_pin = FlyPin(zoom)
+        self._fly_pin.setPos(self.pin_pos())
+        self._fly_pin.setZValue(self.zValue() + 0.5)
+        self.scene().addItem(self._fly_pin)
+        self.update()
+        self._fly_step(0.0)
+        self.scene().animate(self)
+
+    def _place(self, center, scale):
+        """Ставим карточку так, чтобы её середина при этом масштабе оказалась в center."""
+        pin = center - QPointF(0, (self.h / 2 - PIN_Y) * scale)
+        self.setScale(scale)
+        self.setPos(pin - QPointF(self.w / 2, PIN_Y))
+
+    def _fly_step(self, dt):
+        self.fall = min(1.0, self.fall + dt / FLY_TIME)
+        k = self.fall
+        if k < 1.0:
+            if k < 0.75:                                # летит к булавке
+                p = ease_in_out(k / 0.75)
+                end = self._final_pos + QPointF(self.w / 2, self.h / 2)
+                c = self.fly_from + (end - self.fly_from) * p - QPointF(0, math.sin(p * math.pi) * self._fly_arc)
+                self.lift = math.sin(p * math.pi)
+                self.ang = self.rest + (1.0 - p) * 12.6
+                self._place(c, 0.35 + 0.65 * p)
+            else:                                       # прикалывают: сжимается вокруг булавки, та не сдвигается
+                self.lift, self.ang = 0.0, self.rest
+                self.setPos(self._final_pos)
+                self.setScale(1.0 - math.sin((k - 0.75) * 4 * math.pi) * 0.04)
+            self.setRotation(self.ang)
+            self._fly_pin.advance_to(k)
+            self._sync()
+            self.moved.emit()
+            return True
+        self.falling, self.fly_from = False, None
+        self.drop_fly_pin()                             # дальше булавку рисует сама карточка
+        self.lift, self.ang = 0.0, self.rest
+        self.vel = random.choice((-1, 1)) * random.uniform(70.0, 120.0)     # качнулась на булавке
+        self.setRotation(self.ang)
+        self.setScale(1.0)
+        self.setPos(self._final_pos)
+        self.shadow.setOpacity(1.0 - 0.55 * self.dim)
+        self.update()
+        self._sync()
+        self.moved.emit()
+        self.clock.restart()
+        self.timer.start()
+        return False
+
+    def _trash_step(self, dt):
+        self.die_t = min(1.0, self.die_t + dt / MENU_CLOSE)
+        e = ease_in_out(self.die_t)
+        c0, r0 = self._die_start
+        self.setRotation(r0 + 57.3 * e)
+        self._place(c0 + (self.die_into - c0) * e, max(0.001, 1.0 - e))
+        self.shadow.setOpacity(1.0 - e)
+        self._sync()
+        return self.die_t < 1.0
+
     def step(self, dt):
+        if self.fly_from is not None and not self.dying:
+            return self._fly_step(dt)
+        if self.dying and self.die_into is not None:
+            return self._trash_step(dt)
         if self.dying:
             self.die_t = min(1.0, self.die_t + dt / DIE_TIME)
             k = self.die_t
@@ -951,7 +1097,8 @@ class Card(QGraphicsObject):
         return THREAD_COLORS[sc.thread_color]["glow"] if sc is not None else (255, 170, 80)
 
     def to_dict(self):
-        base = self.pos() - self.gofs                # без временного смещения от болтанки связки
+        # без временного смещения от болтанки связки; пока карточка летит — сохраняем место посадки
+        base = self._final_pos if self.falling else self.pos() - self.gofs
         return {"id": self.uid, "pos": [base.x(), base.y()],
                 "rest": self.rest, "z": self.zValue()}
 
@@ -1488,7 +1635,7 @@ class PhotoCard(InlineText, Card):
         if a > 0.001:                                  # подпись и булавка тают вместе с рамкой
             p.setOpacity(p.opacity() * a)
             self._draw_caption(p)
-            draw_pin(p, self.w / 2, PIN_Y, self.pin_hot or self.pin_snap, self.pin_glow())
+            self.paint_pin(p)
         p.restore()
 
     def _cap_fit(self):
@@ -1615,7 +1762,7 @@ class PhotoCard(InlineText, Card):
         p.drawRoundedRect(QRectF(0.5, 0.5, self.w - 1, self.h - 1), 2, 2)
         p.drawPixmap(QRectF(12, 28, self.pw, self.ph), self.pix, QRectF(self.pix.rect()))
         self._draw_caption(p)
-        draw_pin(p, self.w / 2, PIN_Y, self.pin_hot or self.pin_snap, self.pin_glow())
+        self.paint_pin(p)
         self.paint_dim(p)
 
 
@@ -1700,7 +1847,7 @@ class NoteCard(InlineText, Card):
             p.setPen(QColor(43, 36, 24, 80))
             p.drawText(QRectF(14, 30, self.w - 28, 26), TEXT_FLAGS, "Записка…")
         self.ed_paint_caret(p, "text", ink)
-        draw_pin(p, self.w / 2, PIN_Y, self.pin_hot or self.pin_snap, self.pin_glow())
+        self.paint_pin(p)
         self.paint_dim(p)
 
     def to_dict(self):
@@ -1858,7 +2005,7 @@ class NewsCard(InlineText, Card):
                 p.setPen(QColor(46, 43, 37, 80))
                 p.drawText(QRectF(14, self._y_body, inner, self._bh + 2), TEXT_FLAGS, "Текст мелким шрифтом…")
             self.ed_paint_caret(p, "body", bink)
-        draw_pin(p, self.w / 2, PIN_Y, self.pin_hot or self.pin_snap, self.pin_glow())
+        self.paint_pin(p)
         self.paint_dim(p)
 
 
@@ -2494,7 +2641,7 @@ class DossierCard(Card):
             p.setPen(QPen(QColor(120, 95, 50, 110), 1))
             p.drawLine(QPointF(DOS_X0, y + DOS_ROW - 0.5), QPointF(DOS_X0 + DOS_FW, y + DOS_ROW - 0.5))
         self._paint_custom(p)
-        draw_pin(p, self.w / 2, PIN_Y, self.pin_hot or self.pin_snap, self.pin_glow())
+        self.paint_pin(p)
         self.paint_dim(p)
 
     def _paint_single(self, p, k, rect):
@@ -3473,6 +3620,7 @@ class Board(QGraphicsScene):
 
     def remove_card(self, card, animate=False):
         animate = animate and card.isVisible() and not card.falling and not card.dying
+        card.drop_fly_pin()                          # убрали на лету — ждущая булавка тоже не нужна
         card.release_group()
         card.carried = False
         for c in self.cards:
@@ -3650,13 +3798,8 @@ class Board(QGraphicsScene):
         t = self.tile.width()
         x0 = int(math.floor(rect.left() / t)) * t
         y0 = int(math.floor(rect.top() / t)) * t
-        x = x0
-        while x < rect.right():
-            y = y0
-            while y < rect.bottom():
-                p.drawPixmap(x, y, self.tile)
-                y += t
-            x += t
+        p.drawTiledPixmap(QRectF(x0, y0, math.ceil((rect.right() - x0) / t) * t,
+                                 math.ceil((rect.bottom() - y0) / t) * t), self.tile)
         p.restore()
         for fn in list(self.under):                    # дополнения: рисуют на пробке, под карточками и нитками
             p.save()
@@ -3764,97 +3907,236 @@ def draw_menu_icon(p, kind, c, s):
     p.restore()
 
 
+def clamp01(x):
+    return max(0.0, min(1.0, x))
+
+
+def ease_in_out(t):
+    return 4 * t * t * t if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
+
+
+def _draw_menu_object(p, kind, key):
+    """Предмет меню с центром в (0, 0), размер примерно 40x40."""
+    def box(x, y, w, h, color):
+        p.fillRect(QRectF(x, y, w, h), QColor(color))
+
+    def line(x1, y1, x2, y2, color, width):
+        c = QColor(*color) if isinstance(color, tuple) else QColor(color)
+        p.setPen(QPen(c, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+    def dot(x, y, r, color):
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(x, y), r, r)
+
+    if kind == "color":                                   # катушка ниток
+        box(-14, -19, 28, 7, "#c99a5b")
+        box(-11, -12, 22, 24, MENU_SPOOL[key])
+        for y in range(-12, 8, 5):
+            line(-11, y, 11, y + 4, (0, 0, 0, 68), 1.2)
+        box(-14, 12, 28, 7, "#a87a40")
+    elif kind == "note":
+        box(-17, -17, 34, 34, "#f5e28c")
+        box(5, 5, 12, 12, "#d4bb55")
+        for y in range(-9, 4, 6):
+            line(-11, y, 11, y, "#5a4a20", 1.5)
+    elif kind == "news":
+        box(-15, -19, 30, 38, "#e8e4d4")
+        box(-11, -14, 22, 6, "#1c1a16")
+        for y in range(-3, 16, 4):
+            line(-11, y, 11, y, "#666666", 1.2)
+    elif kind == "dossier":                               # папка с ярлычком
+        box(-19, -17, 17, 8, "#c9a056")
+        box(-19, -12, 38, 28, "#dcb56d")
+        box(-10, -4, 20, 9, "#f4ecc2")
+    elif kind == "search":                                # латунная лупа
+        line(5, 5, 17, 17, "#5a3b1c", 7)
+        dot(-4, -4, 15, "#c7a14c")
+        dot(-4, -4, 11, "#bfe0ee")
+        line(-11, -6, -6, -11, "#ffffff", 3)
+    elif kind == "rename":                                # карандаш
+        p.save()
+        p.rotate(45)
+        box(-6, -20, 12, 7, "#d9868a")
+        box(-6, -13, 12, 4, "#c3c9d0")
+        box(-6, -9, 12, 20, "#e8b62c")
+        line(0, -8, 0, 10, "#b98a16", 2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#e3c393"))
+        p.drawPolygon(QPolygonF([QPointF(-6, 11), QPointF(6, 11), QPointF(0, 21)]))
+        p.setBrush(QColor("#2a2a2a"))
+        p.drawPolygon(QPolygonF([QPointF(-2, 17.7), QPointF(2, 17.7), QPointF(0, 21)]))
+        p.restore()
+    elif kind == "trash":                                 # мусорное ведро
+        box(-12, -12, 24, 30, "#8d949d")
+        box(-18, -17, 36, 5, "#c3c9d0")
+        for x in (-7, 0, 7):
+            line(x, -6, x, 12, "#454b53", 2)
+
+
+_menu_sprites = {}
+
+
+def _menu_sprite(kind, key, dpr):
+    """Предмет меню с мягкой тенью (70x70 лог. px), рисуется один раз и кэшируется."""
+    cache = (kind, key, dpr)
+    pm = _menu_sprites.get(cache)
+    if pm is not None:
+        return pm
+    res = max(2.0, dpr * 1.5)                             # с запасом: под курсором предмет растёт
+    n = round(70 * res)
+
+    def blank():
+        img = QImage(n, n, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        return img
+
+    art = blank()
+    q = QPainter(art)
+    q.setRenderHint(QPainter.RenderHint.Antialiasing)
+    q.translate(n / 2, n / 2)
+    q.scale(res, res)
+    _draw_menu_object(q, kind, key)
+    q.end()
+    sil = art.copy()
+    q = QPainter(sil)
+    q.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    q.fillRect(sil.rect(), QColor(0, 0, 0, 135))
+    q.end()
+    small = max(1, round(n / (res * 2.5)))                # дешёвое размытие: уменьшить и растянуть обратно
+    for size in (small, n):
+        sil = sil.scaled(size, size, Qt.AspectRatioMode.IgnoreAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+    out = blank()
+    q = QPainter(out)
+    q.drawImage(QPointF(2.3 * res, 3.5 * res), sil)
+    q.drawImage(QPointF(0, 0), art)
+    q.end()
+    pm = _menu_sprites[cache] = QPixmap.fromImage(out)
+    return pm
+
+
 class MenuItem:
-    def __init__(self, kind, key, angle, label, dist=MENU_DIST):
+    def __init__(self, kind, key, angle, label):
         self.kind, self.key, self.label = kind, key, label
-        self.angle, self.dist = angle, dist      # угол от курсора (0 = вправо, 90 = вниз)
+        self.angle = angle              # направление от центра (0 = вправо, 90 = вниз)
+        self.hot = 0.0                  # 0..1 — плавный отклик на наведение
 
 
 class RadialMenu:
-    """Кружки, которые вылетают из-под курсора при зажатом колёсике.
-    Рисуется поверх вьюпорта в экранных координатах, поэтому от зума не зависит."""
+    """Предметы на столе следователя, вылетающие из-под курсора при зажатом колёсике.
+    Выбор — движением в сторону предмета. Рисуется поверх вьюпорта в экранных координатах."""
 
-    def __init__(self, origin, scene_pos, items, target, current):
-        self.origin = QPointF(origin)
-        self.scene_pos = scene_pos        # куда в сцене класть новую карточку
+    def __init__(self, origin, scene_pos, items, target, current, bounds, in_hand=False):
+        self.origin = QPointF(origin)     # точка нажатия: от неё считаем направление
+        self.center = QPointF(max(bounds.left() + MENU_EDGE, min(bounds.right() - MENU_EDGE, origin.x())),
+                              max(bounds.top() + MENU_EDGE, min(bounds.bottom() - MENU_EDGE, origin.y())))
+        self.scene_pos = scene_pos
         self.items = items
         self.target = target              # карточка или нитка под курсором (для корзины)
         self.current = current            # выбранный цвет нитки
-        self.open = 0.0                   # 0..1 — раскрытость меню
+        self.in_hand = in_hand            # уже тянут настоящую нитку
+        self.cursor = QPointF(origin)
+        self.tip = QPointF(self.center)   # свободный конец нитки меню
+        self.age = 0.0
+        self.q = 0.0                      # 0..1 — прогресс закрытия
         self.opening = True
         self.hover = None
+        self.pin_zoom = 1.0               # масштаб доски: булавка из центра переходит на неё
 
     def advance(self, dt):
         if self.opening:
-            self.open = min(1.0, self.open + dt / 0.22)
-            return True
-        self.open = max(0.0, self.open - dt / 0.14)
-        return self.open > 0.0
+            self.age += dt
+        else:
+            self.q += dt / MENU_CLOSE
+        sm = 1.0 - math.exp(-dt / 0.045)
+        for it in self.items:
+            it.hot += ((1.0 if it is self.hover else 0.0) - it.hot) * sm
+        goal = self.item_pos(self.hover) if self.hover is not None else self.cursor
+        self.tip += (goal - self.tip) * sm
+        return self.q < 1.0
 
-    def _progress(self, i):                # у каждого кружка свой момент вылета (волной)
-        n = len(self.items)
-        stagger = 0.07
-        span = 1.0 - stagger * (n - 1)
-        return max(0.0, min(1.0, (self.open - stagger * i) / span))
-
-    def _final(self, it, bounds):
+    def item_pos(self, it, dist=MENU_DIST):
         a = math.radians(it.angle)
-        x = self.origin.x() + it.dist * math.cos(a)
-        y = self.origin.y() + it.dist * math.sin(a)
-        m = MENU_R + 8
-        return QPointF(max(bounds.left() + m, min(bounds.right() - m, x)),
-                       max(bounds.top() + m, min(bounds.bottom() - m, y)))
+        return self.center + QPointF(math.cos(a), math.sin(a)) * dist
 
-    def item_at(self, pos, bounds):
-        found = None
-        for i, it in enumerate(self.items):
-            if self._progress(i) < 0.7:
-                continue
-            c = self._final(it, bounds)
-            if math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= MENU_R + 6:
-                found = it
+    def item_at(self, pos):
+        dx, dy = pos.x() - self.origin.x(), pos.y() - self.origin.y()
+        if math.hypot(dx, dy) <= MENU_DEAD:
+            return None
+        # с ниткой в руке курсор уезжает далеко тянуть её — там цвета не переключаем
+        if self.in_hand and math.hypot(pos.x() - self.center.x(), pos.y() - self.center.y()) > MENU_DIST + 45:
+            return None
+        a = math.degrees(math.atan2(dy, dx))
+        found, best = None, MENU_SPREAD
+        for it in self.items:
+            d = abs((a - it.angle + 540) % 360 - 180)
+            if d < best:
+                found, best = it, d
         return found
 
     def paint(self, p, bounds):
-        if self.open <= 0.0:
+        if self.q >= 1.0:
             return
+        cl = ease_in_out(clamp01(self.q))
+        c = self.center
+        dpr = p.device().devicePixelRatioF()
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        fade = min(1.0, self.open * 3)
-        p.setOpacity(0.7 * fade)                          # колечко-якорь под курсором
-        p.setPen(QPen(QColor(255, 255, 255, 200), 1.5))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(self.origin, 5, 5)
-        for i, it in enumerate(self.items):
-            pr = self._progress(i)
-            if pr <= 0.0:
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        p.setOpacity(clamp01(self.age / 0.18) * (1.0 - cl))          # доска вокруг темнеет
+        dim = QRadialGradient(c, 150)
+        dim.setColorAt(0.0, QColor(0, 0, 0, 170))
+        dim.setColorAt(20 / 150, QColor(0, 0, 0, 170))
+        dim.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(bounds, dim)
+
+        p.setOpacity(1.0 - cl)
+        if not self.in_hand:                                         # нитка от булавки за курсором
+            hover_color = self.hover.key if self.hover is not None and self.hover.kind == "color" else self.current
+            tip = self.tip + (c - self.tip) * cl
+            path = QPainterPath(c)
+            path.quadTo((c + tip) / 2 + QPointF(0, 20), tip)
+            p.setPen(QPen(QColor(MENU_SPOOL[hover_color]), 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+
+        for it in self.items:
+            chosen = it is self.hover
+            if not self.opening and chosen and it.kind in ("note", "news", "dossier"):
+                continue                                             # отсюда уже летит настоящая карточка
+            delay = ((it.angle + 580) % 360) * 0.0007                # вылетают волной по кругу
+            u = clamp01((self.age - delay) / MENU_OPEN)
+            grow = 1 + 2.2 * (u - 1) ** 3 + 1.2 * (u - 1) ** 2       # с небольшим перелётом
+            pos = self.item_pos(it, MENU_DIST * grow * (1.0 if chosen else 1.0 - cl))
+            pulse = 1.0 + math.sin(cl * math.pi) * 0.25 if chosen else 1.0 - cl
+            scale = grow * (1.0 + it.hot * 0.4) * pulse
+            if scale <= 0.01:
                 continue
-            end = self._final(it, bounds)
-            k = ease_out_back(pr)
-            c = QPointF(self.origin.x() + (end.x() - self.origin.x()) * k,
-                        self.origin.y() + (end.y() - self.origin.y()) * k)
-            hot = it is self.hover
-            selected = it.kind == "color" and it.key == self.current
-            r = MENU_R * (0.35 + 0.65 * min(1.0, pr)) * (1.15 if hot else 1.0)
-            p.setOpacity(min(1.0, pr * 2.5) * fade)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, 90))
-            p.drawEllipse(c + QPointF(2, 3), r, r)
-            if it.kind == "color":
-                body = QColor(THREAD_COLORS[it.key]["hover" if hot else "base"])
-            elif it.kind == "trash":
-                body = QColor("#c62828" if hot else "#8e1b22")
-            else:
-                body = QColor("#3a3a44" if hot else "#2b2b32")
-            p.setBrush(body)
-            strong = hot or selected
-            p.setPen(QPen(QColor(255, 255, 255, 255 if strong else 140), 3.0 if strong else 2.0))
-            p.drawEllipse(c, r, r)
-            draw_menu_icon(p, it.kind, c, r / MENU_R)
-            if selected:                                   # точка в центре — текущий цвет
+            p.setOpacity(1.0 - cl ** 3 if chosen else 1.0 - cl)
+            p.save()
+            p.translate(pos - QPointF(0, it.hot * 6))
+            p.rotate(math.degrees(math.sin(it.angle) * 0.12 * (1.0 - it.hot)))   # лежат чуть криво
+            p.scale(scale, scale)
+            sprite = _menu_sprite(it.kind, it.key if it.kind == "color" else "", dpr)
+            p.drawPixmap(QRectF(-35, -35, 70, 70), sprite, QRectF(sprite.rect()))
+            p.restore()
+            if it.kind == "color" and it.key == self.current:        # точка под текущей катушкой
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor("white"))
-                p.drawEllipse(c, 4 * r / MENU_R, 4 * r / MENU_R)
+                r = 3.5 * clamp01(grow)
+                p.drawEllipse(pos + QPointF(0, 28), r, r)
+
+        # булавка: если выбрали карточку — не гаснет, а остаётся её прикалывать
+        stays = not self.opening and self.hover is not None and self.hover.kind in ("note", "news", "dossier")
+        p.setOpacity(1.0 if stays else 1.0 - cl)
+        p.translate(c)
+        if stays:
+            z = 1.0 + (self.pin_zoom - 1.0) * cl
+            p.scale(z, z)
+        draw_held_pin(p, 1.0)
         p.restore()
 
 
@@ -4252,14 +4534,16 @@ class Drawer:
         opened = smooth01(u / 0.55)                          # сначала надрыв сверху вниз
         gone = smooth01((u - 0.4) / 0.6)                     # потом половинки разлетаются и тают
         pad, w, h = 8.0, float(self.fwid()), float(self.FHT)
-        ratio = self.view.viewport().devicePixelRatioF()
-        sheet = QPixmap(int((w + 2 * pad) * ratio), int((h + 2 * pad) * ratio))
-        sheet.setDevicePixelRatio(ratio)
-        sheet.fill(Qt.GlobalColor.transparent)
-        q = QPainter(sheet)
-        q.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self._paint_folder(q, pad, pad, d["f"], d["i"], shadow=False)
-        q.end()
+        sheet = d.get("sheet")
+        if sheet is None:
+            ratio = self.view.viewport().devicePixelRatioF()
+            sheet = d["sheet"] = QPixmap(int((w + 2 * pad) * ratio), int((h + 2 * pad) * ratio))
+            sheet.setDevicePixelRatio(ratio)
+            sheet.fill(Qt.GlobalColor.transparent)
+            q = QPainter(sheet)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self._paint_folder(q, pad, pad, d["f"], d["i"], shadow=False)
+            q.end()
         x, y = self.fx(), d["y"] - d["rise"]
         seam = [QPointF(sx, h * k / 9.0) for k, sx in enumerate(d["seam"])]
         for side in (-1.0, 1.0):
@@ -4806,7 +5090,11 @@ class BoardView(QGraphicsView):
                 from PySide6.QtGui import QSurfaceFormat
                 from PySide6.QtOpenGLWidgets import QOpenGLWidget
                 fmt = QSurfaceFormat()
-                fmt.setSamples(_DIAG.gl_samples(4) if _DIAG else 4)   # сглаживание краёв (MSAA), по умолчанию 4
+                samples = 4                            # сглаживание краёв (MSAA); на слабой видеокарте: --msaa=0 или 2
+                for arg in sys.argv:
+                    if arg.startswith("--msaa=") and arg[7:].isdigit():
+                        samples = int(arg[7:])
+                fmt.setSamples(_DIAG.gl_samples(samples) if _DIAG else samples)
                 gl = QOpenGLWidget()
                 gl.setFormat(fmt)
                 self.setViewport(gl)
@@ -5343,7 +5631,8 @@ class BoardView(QGraphicsView):
                 self.menu = RadialMenu(e.position(), self.mapToScene(e.position().toPoint()),
                                        [MenuItem("rename", "rename", 270, "Переименовать"),
                                         MenuItem("trash", "trash", 90, "Удалить")],
-                                       self.drawer.folders[n].name, self.scene().thread_color)
+                                       self.drawer.folders[n].name, self.scene().thread_color,
+                                       QRectF(self.viewport().rect()))
                 self._menu_clock.restart()
                 self._menu_timer.start()
                 e.accept()
@@ -5364,7 +5653,7 @@ class BoardView(QGraphicsView):
                 self.drawer.close()
                 e.accept()
                 return
-        if (e.button() == Qt.MouseButton.LeftButton and self.menu is None
+        if (e.button() == Qt.MouseButton.LeftButton and (self.menu is None or not self.menu.opening)
                 and self.scene().clip_click(self.mapToScene(e.position().toPoint()))):
             e.accept()                                         # клик по силуэту скрепки — ставим её
             return
@@ -5452,6 +5741,7 @@ class BoardView(QGraphicsView):
             e.accept()
             return
         if e.button() == Qt.MouseButton.MiddleButton and self.menu is not None:
+            self._menu_hover(e.position())                     # быстрый взмах: берём точку отпускания
             self._close_menu(True)
             e.accept()
             return
@@ -5486,15 +5776,17 @@ class BoardView(QGraphicsView):
                         break
             if target is not None:                  # снизу: корзина
                 items.append(MenuItem("trash", "trash", 90, "Удалить"))
-        self.menu = RadialMenu(vp, spos, items, target, sc.thread_color)
+        self.menu = RadialMenu(vp, spos, items, target, sc.thread_color,
+                               QRectF(self.viewport().rect()), sc.preview is not None)
         self._menu_clock.restart()
         self._menu_timer.start()
 
     def _menu_hover(self, pos):
         m = self.menu
-        if m is None:
+        if m is None or not m.opening:
             return
-        it = m.item_at(pos, QRectF(self.viewport().rect()))
+        m.cursor = QPointF(pos)
+        it = m.item_at(pos)
         if it is not m.hover:
             m.hover = it
             if it is not None and it.kind == "color":    # цвет применяется сразу при наведении
@@ -5512,10 +5804,13 @@ class BoardView(QGraphicsView):
 
     def _close_menu(self, apply):
         m = self.menu
-        if m is None:
+        if m is None or not m.opening:
             return
         m.opening = False
-        it, m.hover = m.hover, None
+        if not apply:
+            m.hover = None
+        it = m.hover
+        m.pin_zoom = self.transform().m11()
         if apply and it is not None and it.kind != "color":
             self._menu_action(m, it)
         self.viewport().update()
@@ -5530,6 +5825,7 @@ class BoardView(QGraphicsView):
             if isinstance(m.target, Thread):
                 sc.remove_thread(m.target, True)
             elif isinstance(m.target, Card):
+                m.target.die_into = self.mapToScene(m.item_pos(it).toPoint())
                 sc.remove_card(m.target, True)
             elif isinstance(m.target, str):                    # папка в ящике: спрашиваем уже после отпускания
                 name = m.target
@@ -5537,21 +5833,30 @@ class BoardView(QGraphicsView):
         elif it.kind == "search":
             QTimer.singleShot(0, self.open_search)
         elif it.kind in ("note", "news", "dossier"):
-            pos, kind = m.scene_pos, it.kind
-            QTimer.singleShot(0, lambda: self._spawn_card(kind, pos))   # диалог — уже после отпускания
+            pin = self.mapToScene(m.center.toPoint())             # булавка меню станет булавкой карточки
+            src = self.mapToScene(m.item_pos(it).toPoint())
+            kind = it.kind
+            QTimer.singleShot(0, lambda: self._spawn_card(kind, pin, src))   # диалог — уже после отпускания
 
-    def _spawn_card(self, kind, pos):
-        if kind == "dossier":                                 # пустое досье: сразу можно печатать фамилию
-            card = self.scene().add_card(DossierCard(), pos, animate=True)
-            card.begin_edit(("fio", "surname"))
-        elif kind == "note":                                  # пустая записка: сразу печатаем, а бросишь пустой — исчезнет
-            card = self.scene().add_card(NoteCard(""), pos, animate=True)
-            card.fresh = True
-            card.begin_edit()
+    def _spawn_card(self, kind, pos, src=None):
+        if kind == "dossier":
+            card = DossierCard()
+        elif kind == "note":
+            card = NoteCard("")
         else:
-            card = self.scene().add_card(NewsCard("", ""), pos, animate=True)
+            card = NewsCard("", "")
+        sc = self.scene()
+        if src is None:                                       # двойной клик: падает сверху, как раньше
+            sc.add_card(card, pos, animate=True)
+        else:                                                 # из меню: pos — место булавки
+            zoom = self.transform().m11()
+            sc.add_card(card, pos + QPointF(0, card.h / 2 - PIN_Y))
+            card.start_fly(src, 24 / zoom, zoom)
+        if kind == "dossier":                                 # пустое досье: сразу можно печатать фамилию
+            card.begin_edit(("fio", "surname"))
+        else:                                                 # бросишь пустой — исчезнет
             card.fresh = True
-            card.begin_edit("head")
+            card.begin_edit("head") if kind == "news" else card.begin_edit()
 
     # --- двойной клик: подпись нитки / новая записка на пустом месте ---
     _label_edit = None
