@@ -335,18 +335,14 @@ def _stroke(q, a, b, color, w):
     q.drawLine(QPointF(*a), QPointF(*b))
 
 
-def _frame(q, left, top, w, h, color, gap=False):
-    """Мини-группа, как на доске: рамка из бечёвки с булавками по углам. gap — разрыв в правой стороне."""
+def _frame(q, left, top, w, h, color):
+    """Мини-группа, как на доске: рамка из бечёвки с булавками по углам."""
     right, bottom = left + w, top + h
-    lines = [((left, top), (right, top)), ((left, top), (left, bottom)), ((left, bottom), (right, bottom))]
-    if gap:
-        lines += [((right, top), (right, top + 4)), ((right, bottom - 4), (right, bottom))]
-    else:
-        lines.append(((right, top), (right, bottom)))
-    for a, b in lines:
+    for a, b in (((left, top), (right, top)), ((right, top), (right, bottom)),
+                 ((right, bottom), (left, bottom)), ((left, bottom), (left, top))):
         _stroke(q, a, b, color, 3.2)
     q.setPen(Qt.PenStyle.NoPen)
-    q.setBrush(QColor("#c62828"))
+    q.setBrush(QColor("#f1e6c6"))
     for x in (left, right):
         for y in (top, bottom):
             q.drawEllipse(QPointF(x, y), 3.0, 3.0)
@@ -363,25 +359,15 @@ def _draw_object(q, kind, ci, text):
         q.drawText(QRectF(-w / 2 + 8, -14, w - 8, 28), Qt.AlignmentFlag.AlignCenter, text)
     elif kind in ("color", "paint"):
         _spool(q, pal(ci))
-    elif kind == "new":                                     # моток пеньки и стикер с плюсом
+    elif kind in ("new", "pull"):                           # моток и стикер: плюс — в группу, минус — из группы
         _spool(q, QColor("#be9f6c"))
         q.fillRect(QRectF(5, 3, 17, 17), QColor("#f5e28c"))
         _stroke(q, (9, 11.5), (18, 11.5), "#5a4a20", 2.4)
-        _stroke(q, (13.5, 7), (13.5, 16), "#5a4a20", 2.4)
-    elif kind == "pull":                                    # карточка выезжает из рамки группы
-        _frame(q, -21, -16, 24, 32, QColor("#d8bd84"), gap=True)
-        q.fillRect(QRectF(-9, -9, 17, 18), QColor("#f6efd8"))
-        for y in (-3, 3):
-            _stroke(q, (-5, y), (4, y), "#6a5a3a", 1.6)
-        for a, b in (((11, 0), (23, 0)), ((18, -6), (23, 0)), ((18, 6), (23, 0))):
-            _stroke(q, a, b, "#ffffff", 3.2)
-    elif kind == "cut":                                     # рамка группы летит в ведро
-        _draw_menu_object(q, "trash", "")
-        q.save()
-        q.translate(3, -23)
-        q.rotate(16)
-        _frame(q, -11, -7, 22, 14, pal(ci))
-        q.restore()
+        if kind == "new":
+            _stroke(q, (13.5, 7), (13.5, 16), "#5a4a20", 2.4)
+    elif kind == "cut":                                     # перечёркнутая рамка группы
+        _frame(q, -17, -12, 34, 24, pal(ci))
+        _stroke(q, (-19, 19), (19, -19), "#c62828", 4.5)
     elif kind == "more":                                    # стопка ярлычков
         for i, c in ((2, "#c9bb92"), (1, "#ddd0a8"), (0, "#efe4c0")):
             q.fillRect(QRectF(-19 + i * 4, -6 - i * 7, 34, 18), QColor(c))

@@ -41,12 +41,12 @@ from PySide6.QtCore import QEvent
 from PySide6.QtCore import QElapsedTimer, QFile, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QImage, QImageReader,
                            QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker, QPen,
-                           QPixmap,
+                           QPixmap, QRegion,
                            QPolygonF, QRadialGradient, QShortcut, QTextLayout, QTextOption, QTransform)
-from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, QGraphicsItem,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog, QDialogButtonBox, QFrame, QGraphicsItem,
                                QGraphicsObject, QLabel, QLineEdit,
                                QGraphicsScene, QGraphicsView, QInputDialog,
-                               QHBoxLayout, QMessageBox, QPlainTextEdit, QToolButton, QVBoxLayout)
+                               QHBoxLayout, QMessageBox, QPlainTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 import paper_dialog
 from paper_dialog import PlainPasteEdit, clipboard_text
@@ -3968,9 +3968,22 @@ def _draw_menu_object(p, kind, key):
         p.setBrush(QColor("#2a2a2a"))
         p.drawPolygon(QPolygonF([QPointF(-2, 17.7), QPointF(2, 17.7), QPointF(0, 21)]))
         p.restore()
+    elif kind == "photo":                                 # полароид
+        box(-15, -18, 30, 36, "#fbf9f0")
+        box(-11, -14, 22, 22, "#6f8796")
+        dot(5, -8, 3.5, "#f3e7b0")
+        line(-8, 3, -2, -4, "#3f5560", 4)
+        line(-2, -4, 6, 3, "#3f5560", 4)
+    elif kind == "page":                                  # лист блокнота
+        box(-14, -18, 28, 36, "#f4f1e4")
+        for y in range(-9, 14, 6):
+            line(-11, y, 11, y, "#8fa6bd", 1.2)
+        line(-8, -17, -8, 16, "#d9868a", 1.2)
     elif kind == "trash":                                 # мусорное ведро
         box(-12, -12, 24, 30, "#8d949d")
         box(-18, -17, 36, 5, "#c3c9d0")
+        for x1, y1, x2, y2 in ((-6, -18, -6, -22), (-6, -22, 6, -22), (6, -22, 6, -18)):   # ручка крышки
+            line(x1, y1, x2, y2, "#c3c9d0", 3)
         for x in (-7, 0, 7):
             line(x, -6, x, 12, "#454b53", 2)
 
@@ -4105,7 +4118,7 @@ class RadialMenu:
 
         for it in self.items:
             chosen = it is self.hover
-            if not self.opening and chosen and it.kind in ("note", "news", "dossier"):
+            if not self.opening and chosen and it.kind in ("note", "news", "dossier", "search"):
                 continue                                             # отсюда уже летит настоящая карточка
             delay = ((it.angle + 580) % 360) * 0.0007                # вылетают волной по кругу
             u = clamp01((self.age - delay) / MENU_OPEN)
@@ -4150,54 +4163,77 @@ def menu_icon(kind, size=36):
     return QIcon(pm)
 
 
+class FilterButton(QAbstractButton):
+    """Фильтр поиска: тот же предмет, что в меню. Выбранный приподнят и обведён красным карандашом."""
+
+    def __init__(self, kind, parent):
+        super().__init__(parent)
+        self.kind = kind
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        c = QPointF(self.width() / 2, self.height() / 2)
+        lift = 4 if self.isChecked() else (2 if self.underMouse() else 0)
+        sprite = _menu_sprite(self.kind, "", self.devicePixelRatioF())
+        p.drawPixmap(QRectF(c.x() - 30, c.y() - 30 - lift, 60, 60), sprite, QRectF(sprite.rect()))
+        if self.isChecked():
+            p.setPen(QPen(QColor("#c62828"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(QRectF(c.x() - 25, c.y() - 27, 50, 52), 40 * 16, 345 * 16)     # от руки: чуть не сходится
+            p.drawArc(QRectF(c.x() - 23, c.y() - 26, 48, 50), 20 * 16, 60 * 16)
+
+
+class CrossButton(QAbstractButton):
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor("#b9262c" if self.underMouse() else "#6a5a3a"), 2.4, Qt.PenStyle.SolidLine,
+                      Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(7, 7), QPointF(17, 18))
+        p.drawLine(QPointF(17, 6), QPointF(7, 17))
+
+
 class SearchPanel(QFrame):
-    """Плашка поиска сверху: строка запроса и кнопки-фильтры по типу карточки."""
+    """Бланк поиска «в руке»: запрос по линейке, предметы-фильтры, красный штамп. Вокруг — поле под тень."""
     changed = Signal()
+    PW, PH, M = 400, 132, 32                                   # размер листа и поля под тень
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.setObjectName("searchPanel")
-        self.setStyleSheet(
-            "#searchPanel { background: rgba(28, 28, 34, 235); border: 1px solid rgba(255,255,255,70);"
-            " border-radius: 10px; }"
-            "QLineEdit { background: #1d1d22; color: white; border: 1px solid #4a4a55; border-radius: 6px;"
-            " padding: 5px 8px; font-size: 14px; selection-background-color: #5b8dee; }"
-            "QToolButton { background: #2b2b32; border: 2px solid #4a4a55; border-radius: 8px; }"
-            "QToolButton:hover { background: #3a3a44; }"
-            "QToolButton:checked { background: #3d4f78; border: 2px solid #8fb2ff; }"
-            "QLabel { color: #c9c9d2; font-size: 12px; }")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 10, 10, 8)
-        lay.setSpacing(8)
+        m = self.M
+        self.setFixedSize(self.PW + 2 * m, self.PH + 2 * m)
+        self.paper = QRect(m, m, self.PW, self.PH)
+        self._back = None                                      # лист с тенью печётся один раз
+        self.stamp = ""
         self.edit = PlainPasteEdit()
-        self.edit.setPlaceholderText("Поиск по подписям и тексту…")
-        self.edit.setClearButtonEnabled(True)
+        self.edit.setParent(self)
+        self.edit.setFont(hand_font(14))
+        self.edit.setPlaceholderText("Кого ищем?")
+        self.edit.setStyleSheet("QLineEdit { background: transparent; border: none; color: #2b2418;"
+                                " selection-background-color: #c9a056; }")
+        self.edit.setGeometry(m + 18, m + 14, self.PW - 62, 34)
         self.edit.textChanged.connect(lambda _t: self.changed.emit())
-        lay.addWidget(self.edit)
-        row = QHBoxLayout()
-        row.setSpacing(6)
+        self.close_btn = CrossButton(self)
+        self.close_btn.setGeometry(m + self.PW - 32, m + 8, 24, 24)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.buttons = {}
-        for kind, tip in (("note", "Записки"), ("news", "Газеты"), ("photo", "Фотки"), ("dossier", "Досье"),
-                          ("page", "Листы блокнота")):
-            b = QToolButton()
-            b.setCheckable(True)
-            b.setIcon(menu_icon(kind))
-            b.setIconSize(QSize(28, 28))
+        for i, (kind, tip) in enumerate((("note", "Записки"), ("news", "Газеты"), ("photo", "Фотки"),
+                                         ("dossier", "Досье"), ("page", "Листы блокнота"))):
+            b = FilterButton(kind, self)
             b.setToolTip(tip)
-            b.setFixedSize(42, 40)
+            b.setGeometry(m + 10 + i * 54, m + 62, 56, 62)
             b.toggled.connect(lambda _c: self.changed.emit())
-            row.addWidget(b)
             self.buttons[kind] = b
-        row.addSpacing(6)
-        self.info = QLabel("")
-        row.addWidget(self.info, 1)
-        lay.addLayout(row)
 
     def kinds(self):
         return {k for k, b in self.buttons.items() if b.isChecked()}
 
     def set_info(self, n):
-        self.info.setText("" if n < 0 else ("Ничего не найдено" if n == 0 else f"Найдено: {n}"))
+        self.stamp = "" if n < 0 else ("пусто" if n == 0 else f"найдено {n}")
+        self.update()
 
     def reset(self):
         for w in [self.edit, *self.buttons.values()]:
@@ -4208,6 +4244,51 @@ class SearchPanel(QFrame):
         for w in [self.edit, *self.buttons.values()]:
             w.blockSignals(False)
         self.set_info(-1)
+
+    def mousePressEvent(self, e):
+        e.setAccepted(self.paper.contains(e.position().toPoint()))     # поля с тенью щелчки пропускают на доску
+
+    def _bake(self, ratio):
+        pm = QPixmap(round(self.width() * ratio), round(self.height() * ratio))
+        pm.setDevicePixelRatio(ratio)
+        pm.fill(Qt.GlobalColor.transparent)
+        q = QPainter(pm)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.setPen(Qt.PenStyle.NoPen)
+        r = QRectF(self.paper)
+        q.setBrush(QColor(0, 0, 0, 9))
+        for g in range(20, 0, -2):                             # большая мягкая тень: лист висит над доской
+            q.drawRoundedRect(r.translated(0, 10).adjusted(-g, -g, g, g), g + 2, g + 2)
+        q.fillRect(r, QColor("#efe4c0"))
+        q.setPen(QPen(QColor("#8a7a55"), 1))
+        q.drawLine(QPointF(r.left() + 18, r.top() + 50), QPointF(r.right() - 18, r.top() + 50))
+        q.end()
+        return pm
+
+    def paintEvent(self, e):
+        ratio = self.devicePixelRatioF()
+        if self._back is None or self._back.devicePixelRatio() != ratio:
+            self._back = self._bake(ratio)
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self._back)
+        if self.stamp:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.translate(self.paper.right() - 62, self.paper.top() + 96)
+            p.rotate(-8)
+            p.setPen(QPen(QColor("#b9262c"), 2))
+            p.setFont(hand_font(11))
+            box = QRectF(-52, -14, 104, 28)
+            p.drawRoundedRect(box, 3, 3)
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, self.stamp)
+
+    def snapshot(self):
+        """Картинка бланка со всем содержимым — она и летает, пока настоящий виджет спрятан."""
+        ratio = self.devicePixelRatioF()
+        pm = QPixmap(round(self.width() * ratio), round(self.height() * ratio))
+        pm.setDevicePixelRatio(ratio)
+        pm.fill(Qt.GlobalColor.transparent)
+        self.render(pm, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        return pm
 
 
 def smooth01(x):
@@ -5181,6 +5262,11 @@ class BoardView(QGraphicsView):
         self._update_title()
         self.search = SearchPanel(self.viewport())      # поиск: плашка сверху, прячется по Esc
         self.search.changed.connect(self._search_changed)
+        self.search.close_btn.clicked.connect(self.close_search)
+        self._slip = None                                  # бланк поиска в полёте
+        self._slip_timer = QTimer(self)
+        self._slip_timer.setInterval(16)
+        self._slip_timer.timeout.connect(self._slip_tick)
         self.search.hide()
         QShortcut(QKeySequence("Esc"), self).activated.connect(self._escape)
         self.drawer = Drawer(self)                      # шкаф с досками в левом верхнем углу
@@ -5314,6 +5400,7 @@ class BoardView(QGraphicsView):
         self._plug_paint(p, r)
         if self.menu is not None:
             self.menu.paint(p, QRectF(r))
+        self._paint_slip(p)
         p.end()
 
     def drawForeground(self, p, rect):
@@ -5330,6 +5417,7 @@ class BoardView(QGraphicsView):
         self._plug_paint(p, r)
         if self.menu is not None:
             self.menu.paint(p, QRectF(r))
+        self._paint_slip(p)
         p.restore()
 
     # --- указатель на ближайшую карточку, когда на экране не видно ни одной ---
@@ -5483,11 +5571,12 @@ class BoardView(QGraphicsView):
         p.restore()
 
     # --- поиск ---
+    def _search_home(self):
+        return QPoint((self.viewport().width() - self.search.width()) // 2, -14)   # лист — в 18 px от верха
+
     def _place_search(self):
-        w = max(300, min(380, self.viewport().width() - 24))
-        self.search.setFixedWidth(w)
-        self.search.adjustSize()
-        self.search.move((self.viewport().width() - w) // 2, 14)
+        if self._slip is None:
+            self.search.move(self._search_home())
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -5500,12 +5589,57 @@ class BoardView(QGraphicsView):
         self.drawer.hover_at(None)
         self._plug("leave")
 
-    def open_search(self):
-        self._place_search()
+    def open_search(self, src=None):
+        flying = self._slip is not None and self._slip["opening"]
+        if flying or (self._slip is None and self.search.isVisible()):
+            self.search.edit.setFocus()
+            self.search.edit.selectAll()
+            return
+        home = self._search_home()
+        end = QPointF(home) + QPointF(self.search.width() / 2, self.search.height() / 2)
+        src = QPointF(src) if src is not None else QPointF(end.x(), -60.0)
+        self._slip = {"pm": self.search.snapshot(), "from": src, "to": end, "t": 0.0, "opening": True}
+        self.search.move(-3000, -3000)                     # пока летит, настоящий ждёт за кадром и уже ловит ввод
         self.search.show()
         self.search.raise_()
         self.search.edit.setFocus()
-        self.search.edit.selectAll()
+        self._slip_clock = time.monotonic()
+        self._slip_timer.start()
+
+    def _slip_tick(self):
+        a, now = self._slip, time.monotonic()
+        dt, self._slip_clock = min(0.05, now - self._slip_clock), now
+        a["t"] = min(1.0, a["t"] + dt / (0.40 if a["opening"] else 0.22))
+        if a["t"] >= 1.0:
+            if a["opening"]:                               # сначала ставим настоящий, потом убираем картинку
+                self.search.move(self._search_home())
+                self.search.repaint()
+            self._slip = None
+            self._slip_timer.stop()
+        self.viewport().update()
+
+    def _paint_slip(self, p):
+        a = self._slip
+        if a is None:
+            return
+        t = a["t"]
+        e = ease_in_out(t)
+        if a["opening"]:                                   # летит из лупы по дуге и растёт всю дорогу
+            center = a["from"] + (a["to"] - a["from"]) * e - QPointF(0, math.sin(e * math.pi) * 36)
+            bump = math.sin((t - 0.75) / 0.25 * math.pi) * 0.035 if t > 0.75 else 0.0     # лёгкий толчок в конце
+            scale, tilt, alpha = 0.12 + 0.88 * e + bump, -8.0 * (1.0 - e), min(1.0, t * 4)
+        else:                                              # сжимается и пропадает
+            center, scale, tilt, alpha = a["to"], 1.0 - 0.9 * e, 6.0 * e, 1.0 - e
+        p.save()
+        p.resetTransform()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.setOpacity(alpha)
+        p.translate(center)
+        p.rotate(tilt)
+        p.scale(scale, scale)
+        w, h = self.search.width(), self.search.height()
+        p.drawPixmap(QPointF(-w / 2, -h / 2), a["pm"])
+        p.restore()
 
     def _search_changed(self):
         self.search.set_info(self.scene().run_search(self.search.edit.text(), self.search.kinds()))
@@ -5518,8 +5652,16 @@ class BoardView(QGraphicsView):
         self.drawer.close()
 
     def close_search(self):
-        self.search.reset()
+        shown = self.search.isVisible()
+        if shown:
+            home = self._search_home()
+            end = QPointF(home) + QPointF(self.search.width() / 2, self.search.height() / 2)
+            self._slip = {"pm": self.search.snapshot(), "from": end, "to": end, "t": 0.0, "opening": False}
+            self._slip_clock = time.monotonic()
+            self._slip_timer.start()
+            self.viewport().repaint()                      # картинка уже лежит под бланком — прячем без моргания
         self.search.hide()
+        self.search.reset()
         self.scene().clear_search()
         self.setFocus()
 
@@ -5831,7 +5973,8 @@ class BoardView(QGraphicsView):
                 name = m.target
                 QTimer.singleShot(0, lambda: self.delete_board(name))
         elif it.kind == "search":
-            QTimer.singleShot(0, self.open_search)
+            src = m.item_pos(it)                                  # бланк вылетает из лупы
+            QTimer.singleShot(0, lambda: self.open_search(src))
         elif it.kind in ("note", "news", "dossier"):
             pin = self.mapToScene(m.center.toPoint())             # булавка меню станет булавкой карточки
             src = self.mapToScene(m.item_pos(it).toPoint())
