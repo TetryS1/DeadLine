@@ -360,7 +360,7 @@ def _draw_object(q, kind, ci, text):
     elif kind in ("color", "paint"):
         _spool(q, pal(ci))
     elif kind in ("new", "pull"):                           # моток и стикер: плюс — в группу, минус — из группы
-        _spool(q, QColor("#be9f6c"))
+        _spool(q, pal(ci) if kind == "pull" and ci >= 0 else QColor("#be9f6c"))   # минус — в цвет своей группы
         q.fillRect(QRectF(5, 3, 17, 17), QColor("#f5e28c"))
         _stroke(q, (9, 11.5), (18, 11.5), "#5a4a20", 2.4)
         if kind == "new":
@@ -916,7 +916,8 @@ class Groups:
         if len(pool) > 3:
             items.append(Item("more", 270))
         if any(self.is_grouped(c) for c in sel):
-            items.append(Item("pull", 90))
+            src = [g for g in self.groups if sel_uids & g.uids]     # из нескольких сразу — обычная пенька
+            items.append(Item("pull", 90, ci=src[0].ci if len(src) == 1 else -1))
         pop = Popup(self._clamp(pos, max(118.0, 34.0 + maxw * 1.1)), pos, items)
         pop.pool = pool
         self._fill_page(pop)
@@ -1551,7 +1552,7 @@ class Groups:
 
         p.setOpacity(1.0 - cl)                                      # нитка от булавки за курсором
         h = pop.hover
-        if h is not None and h.kind in ("color", "add"):
+        if h is not None and (h.kind in ("color", "add") or (h.kind == "pull" and h.ci >= 0)):
             col = pal(h.ci)
         else:
             col = pop.group.color() if pop.group is not None else QColor(*TWINE_TAN)
