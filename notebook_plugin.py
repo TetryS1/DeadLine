@@ -31,11 +31,21 @@ CORNER = 40               # уголок листания
 MAX_PAGE_CHARS = 4000
 ITEM_MAX = 300            # символов в одном пункте чек-листа
 BOX = 14                  # квадратик пункта
+TEAR_W = 16               # ширина полоски у левого края, за которую вырывают страницу
+PERF_X = 8                # линия перфорации
+PERF_Y0, PERF_Y1 = TOP - 6, PAGE_H - BOT
+PERF_STEP = 7             # шаг между дырочками перфорации
+PULSE_TIME = 2.2          # сек: перфорация дважды мигает, когда блокнот открылся (подсказка, что за неё тянут)
 
 INK = QColor("#1f2f52")
 INK_DONE = QColor(31, 47, 82, 120)
 PAPER_EDGE = QColor("#d8cfae")
 BACK_PAPER = QColor("#ebe3c8")      # оборотная сторона страницы
+
+
+def mix_rgba(a, b, k):
+    """Цвет между двумя (r, g, b, a): k=0 — первый, k=1 — второй."""
+    return QColor(*[int(x + (y - x) * k) for x, y in zip(a, b)])
 
 
 def quad_coeffs(w, h, q):
@@ -346,6 +356,9 @@ class PageEditor(PageEditMixin, QObject):
 
 
 class Notebook:
+    hot_zone = None         # над чем сейчас мышь (см. zone): подсветка перфорации и кнопок
+    pulse = None            # сколько секунд мигает перфорация после открытия (None — не мигает)
+
     def __init__(self, view):
         self.view = view
         self.pages = [Page() for _ in range(PAGES)]
@@ -758,6 +771,7 @@ class Notebook:
 
     def open(self):
         self.tt = 1.0
+        self.pulse = 0.0                                      # как только раскроется — перфорация мигнёт
         self.wake()
 
     def close(self):
@@ -766,6 +780,7 @@ class Notebook:
             sc.end_edit()
         self.tt = 0.0
         self.drag = None
+        self.pulse = None
         self.wake()
 
     # ------------------------------------------------------------------ анимация
@@ -786,6 +801,11 @@ class Notebook:
             active = True
             if self.flip[2] >= 1.0:
                 self.flip = None
+        if self.pulse is not None and self.is_open():
+            self.pulse += dt
+            active = True
+            if self.pulse >= PULSE_TIME:
+                self.pulse = None
         self.dirty_area()
         if not active:
             self.timer.stop()
@@ -1060,13 +1080,12 @@ class Notebook:
         pg = self.pages[i]
         torn = rip is None and self.is_torn(pg)
         if rip is None:
-            p.setPen(Qt.PenStyle.NoPen)                       # дырочки под переплёт
-            p.setBrush(QColor(60, 45, 35, 140))
-            for k in range(5):
-                p.drawEllipse(QPointF(14, PAGE_H * (k + 1) / 6.0), 3.2, 3.2)
             if not torn:                                      # линия перфорации: за неё страницу вырывают
-                p.setPen(QPen(QColor(120, 100, 70, 85), 1.0, Qt.PenStyle.DashLine))
-                p.drawLine(QPointF(8, TOP - 6), QPointF(8, PAGE_H - BOT))
+                here = live and i == self.cur
+                pulse = 0.0
+                if here and self.pulse is not None:
+                    pulse = 0.5 - 0.5 * math.cos(min(1.0, self.pulse / PULSE_TIME) * 4.0 * math.pi)    # два мигания
+                self._perforation(p, here and self.hot_zone == "tear", pulse)
         if torn:                                              # (все страницы вырваны — просто пустой лист)
             pass
         elif pg.mode == "list":
@@ -1098,6 +1117,35 @@ class Notebook:
         cx, cy, ch = box.caret_xy(pos)
         p.setPen(QPen(INK, 1.3))
         p.drawLine(QPointF(origin.x() + cx, origin.y() + cy + 1), QPointF(origin.x() + cx, origin.y() + cy + ch - 1))
+
+    @staticmethod
+    def _perforation(p, hot, pulse):
+        """Линия отрыва: ряд дырочек, как у настоящего отрывного листа, и затемнённая полоска, за которую тянут.
+        hot — мышь над полоской (всё краснеет); pulse (0..1) — мигание после открытия блокнота."""
+        k = 1.0 if hot else pulse
+        tint = mix_rgba((110, 80, 45, 51), (179, 56, 44, 77), k)
+        g = QLinearGradient(0, 0, TEAR_W, 0)
+        g.setColorAt(0.0, tint)
+        g.setColorAt(1.0, QColor(tint.red(), tint.green(), tint.blue(), 0))
+        p.fillRect(QRectF(0, PERF_Y0, TEAR_W, PERF_Y1 - PERF_Y0), g)
+        n = int((PERF_Y1 - PERF_Y0) // PERF_STEP) + 1
+        r = 1.6 + 0.5 * k
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 250, 240, 215))                # светлая «фаска» со стороны света: дырочки выглядят выбитыми
+        for j in range(n):
+            p.drawEllipse(QPointF(PERF_X + 1.2, PERF_Y0 + 1.2 + j * PERF_STEP), r - 0.2, r - 0.2)
+        p.setBrush(mix_rgba((91, 70, 49, 205), (179, 56, 44, 255), k))
+        for j in range(n):
+            p.drawEllipse(QPointF(PERF_X, PERF_Y0 + j * PERF_STEP), r, r)
+        pen = QPen(mix_rgba((107, 82, 51, 180), (179, 56, 44, 255), k), 1.4)      # ножнички над линией
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        ox, oy = 1.0, 22.0
+        p.drawEllipse(QPointF(ox + 3.5, oy + 11.0), 2.2, 2.2)
+        p.drawEllipse(QPointF(ox + 9.5, oy + 11.0), 2.2, 2.2)
+        p.drawLine(QPointF(ox + 4.8, oy + 9.2), QPointF(ox + 11.0, oy))
+        p.drawLine(QPointF(ox + 8.2, oy + 9.2), QPointF(ox + 2.0, oy))
 
     def _items(self, p, pg, live):
         """Пункты чек-листа: квадратик слева, текст по линейке, сделанное зачёркнуто."""
@@ -1206,6 +1254,11 @@ class Notebook:
 
     def _ui(self, p, sx, y, flaps=True):
         # режим страницы, булавка и крестик
+        for name, dx in (("mode", 94), ("pin", 64), ("close", 34)):      # под мышью — кнопка подсвечивается
+            if self.hot_zone == name:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(70, 60, 50, 33))
+                p.drawRoundedRect(QRectF(sx + PAGE_W - dx, y + 10, BTN, BTN), 6, 6)
         pen = QPen(QColor(70, 60, 50, 210), 2.0)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         self._mode_btn(p, QRectF(sx + PAGE_W - 94, y + 10, BTN, BTN), self.pages[self.cur].mode == "list")
@@ -1227,6 +1280,24 @@ class Notebook:
         if flaps and self.has_prev():
             x1, y1 = sx, y + PAGE_H
             self._flap(p, flap, x1 + 30, y1, x1, y1 - 30, x1 + 30, y1 - 30)
+        if flaps and self.hot_zone == "tear":
+            self._tear_chip(p, sx, y)
+
+    def _tear_chip(self, p, sx, y):
+        """Подсказка у верха страницы, пока мышь на полоске отрыва."""
+        text = "потяни, чтобы вырвать"
+        f = QFont(self.num_font)
+        f.setItalic(False)
+        f.setPointSize(9)
+        p.save()
+        p.setFont(f)
+        r = QRectF(sx + 24, y + 12, QFontMetrics(f).horizontalAdvance(text) + 20, 22)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(58, 42, 28, 235))
+        p.drawRoundedRect(r, 11, 11)
+        p.setPen(QColor("#fbf3dc"))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+        p.restore()
 
     @staticmethod
     def _mode_btn(p, mb, lst):
@@ -1255,6 +1326,12 @@ class Notebook:
         p.drawPath(path)
 
     # ------------------------------------------------------------------ события (их присылает BoardView)
+    def _set_hot(self, z):
+        """Запоминаем, над чем мышь, и просим перерисовать: от этого зависит подсветка полоски отрыва и кнопок."""
+        if z != self.hot_zone:
+            self.hot_zone = z
+            self.dirty_area()
+
     def _set_cursor(self, shape):
         if shape == self._cursor:
             return
@@ -1411,6 +1488,7 @@ class Notebook:
             if (pos - self.tear_start).manhattanLength() > 10:
                 self.tear_start = None
                 self.pressed = False
+                self._set_hot(None)
                 self.tear_out(pos)                            # дальше лист ведут движения мыши
             return True
         d = self.drag
@@ -1426,6 +1504,8 @@ class Notebook:
             return True
         z = self.zone(pos)
         self.hover_any = z is not None
+        # подсвечиваем только когда мышь просто гуляет: с зажатой кнопкой на доске что-то тащат (чужую карточку)
+        self._set_hot(z if e.buttons() == Qt.MouseButton.NoButton else None)
         shapes = {"peek": Qt.CursorShape.PointingHandCursor, "close": Qt.CursorShape.PointingHandCursor,
                   "pin": Qt.CursorShape.PointingHandCursor, "next": Qt.CursorShape.PointingHandCursor,
                   "prev": Qt.CursorShape.PointingHandCursor, "text": Qt.CursorShape.IBeamCursor,
@@ -1479,6 +1559,7 @@ class Notebook:
 
     def leave(self):
         self.hover_any = False
+        self._set_hot(None)
         self._set_cursor(None)
 
     # ------------------------------------------------------------------ сохранение
@@ -1538,6 +1619,7 @@ class Notebook:
         self.t = self.tt = 1.0 if (self.pinned and d.get("open")) else 0.0
         self.flip = self.drag = self.tearing = self.tear_start = None
         self.pressed = self.drop_hot = False
+        self.hot_zone = self.pulse = None
         self.fg = []
         self._sync_lift()                                    # вернуть сцене всё, что рисовали сами
         for c in list(sc.cards):                              # вырванные листы — карточки доски: привязываем к местам
